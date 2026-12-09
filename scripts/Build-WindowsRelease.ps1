@@ -5,6 +5,9 @@ param(
     [string]$QtDir = $env:QTDIR,
     [string]$DotNet = 'dotnet',
     [string]$Xmake = 'xmake',
+    [string]$CMake = 'cmake',
+    [ValidatePattern('^Visual Studio ')]
+    [string]$CMakeGenerator,
     [string]$BaseZip,
     [string]$WorkRoot = (Join-Path ([IO.Path]::GetTempPath()) 'CS2BotImprover-release'),
     [string]$OutputDirectory
@@ -19,6 +22,7 @@ if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist/windows' }
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $dotnetExe = (Get-Command $DotNet -CommandType Application).Source | Select-Object -First 1
 $xmakeExe = (Get-Command $Xmake -CommandType Application).Source | Select-Object -First 1
+$cmakeExe = (Get-Command $CMake -CommandType Application).Source | Select-Object -First 1
 if (!$QtDir) { throw 'Specify -QtDir or set QTDIR to the Windows x64 MSVC Qt 6 SDK directory.' }
 $qt = (Resolve-Path -LiteralPath $QtDir).Path
 if (!(Test-Path -LiteralPath (Join-Path $qt 'bin/windeployqt.exe') -PathType Leaf)) { throw "Qt deployment tool missing in $qt" }
@@ -102,30 +106,40 @@ foreach ($tier in 'Low','Medium','High') {
 if (@($difficultyHashes.Values | Sort-Object -Unique).Count -ne 3) { throw 'Difficulty VPKs must be distinct for the Panel to identify them.' }
 [IO.File]::Copy((Join-Path $game 'overrides/Medium/botprofile.vpk'), (Join-Path $game 'overrides/botprofile.vpk'))
 
-Write-Host 'Building BotBuy and NadeSystem against the release dependencies...'
+function Expand-PinnedSource([string]$Source, [string]$Pin, [string]$Destination, [string]$Patch) {
+    # Read the pinned commit, not the actual contents of a submodule checkout.
+    $gitDir = Invoke-Native 'git' @('-C',$Source,'rev-parse','--absolute-git-dir')
+    $archive = Join-Path $work ('source-' + (Split-Path $Destination -Leaf) + '.zip')
+    $gitOptions = @('-c','core.autocrlf=false','-c','core.eol=lf',"--git-dir=$gitDir")
+    Invoke-Native 'git' ($gitOptions + @('archive','--format=zip',"--output=$archive",$Pin))
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $Destination, $true)
+    if ($Patch) {
+        # Explicit work tree keeps apply isolated even when -WorkRoot is inside a repository.
+        Require-File $Patch
+        Invoke-Native 'git' ($gitOptions + @('-C',$Destination,"--work-tree=$Destination",'apply','--whitespace=nowarn',$Patch))
+    }
+}
+
+Write-Host 'Building BotBuy, NadeSystem, BotState and BotAimImprover against the release dependencies...'
 $sharedApi = Join-Path $game 'addons/counterstrikesharp/shared/BotControllerApi/BotControllerApi.dll'
 Require-File $sharedApi
 $pluginHashes = [ordered]@{}
 $pluginSources = [ordered]@{}
-foreach ($plugin in 'BotBuy','NadeSystem') {
+foreach ($plugin in 'BotBuy','NadeSystem','BotState','BotAimImprover') {
     $relative = "addons/counterstrikesharp/plugins/$plugin"
     $pluginSource = Join-Path $repo $relative
     $buildSource = Join-Path $work "source/$plugin"
     $buildOutput = Join-Path $work "compiled/$plugin"
     $patch = Join-Path $repo "patches/$plugin.patch"
-    Require-File $patch
-    # Use the upstream gitlink, not a possibly modified or detached submodule checkout.
     $pin = Invoke-Native 'git' @('-C',$repo,'rev-parse',":$relative")
-    $pluginGitDir = Invoke-Native 'git' @('-C',$pluginSource,'rev-parse','--absolute-git-dir')
-    $archive = Join-Path $work "source-$plugin.zip"
-    $gitOptions = @('-c','core.autocrlf=false','-c','core.eol=lf',"--git-dir=$pluginGitDir")
-    Invoke-Native 'git' ($gitOptions + @('archive','--format=zip',"--output=$archive",$pin))
-    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $buildSource)
-    # Explicit work tree keeps apply isolated even when -WorkRoot is inside a repository.
-    Invoke-Native 'git' ($gitOptions + @('-C',$buildSource,"--work-tree=$buildSource",'apply','--whitespace=nowarn',$patch))
+    Expand-PinnedSource $pluginSource $pin $buildSource $patch
     $pluginSources[$plugin] = @{ baseCommit = $pin; patchSha256 = (Get-Sha $patch) }
     $argsForBuild = @('build',(Join-Path $buildSource "$plugin.csproj"),'-c','Release','-o',$buildOutput)
     if ($plugin -eq 'NadeSystem') { $argsForBuild += "-p:BotControllerApiPath=$sharedApi" }
+    if ($plugin -eq 'BotState') {
+        [void][IO.Directory]::CreateDirectory((Join-Path $buildSource 'libs'))
+        [IO.File]::Copy($sharedApi, (Join-Path $buildSource 'libs/BotControllerApi.dll'))
+    }
     Invoke-Native $dotnetExe $argsForBuild
     foreach ($suffix in '.dll','.deps.json','.pdb') {
         $fileName = "$plugin$suffix"
@@ -135,6 +149,45 @@ foreach ($plugin in 'BotBuy','NadeSystem') {
     }
     $pluginHashes[$plugin] = Get-Sha (Join-Path $game "$relative/$plugin.dll")
 }
+
+Write-Host 'Building BotVision and its pinned SDK sources...'
+$visionRelative = 'addons/BotVision'
+$visionSource = Join-Path $repo $visionRelative
+$visionBuild = Join-Path $work 'source/BotVision'
+$visionCompiled = Join-Path $work 'compiled/BotVision'
+$visionPatch = Join-Path $repo 'patches/BotVision.patch'
+$visionPin = Invoke-Native 'git' @('-C',$repo,'rev-parse',":$visionRelative")
+Expand-PinnedSource $visionSource $visionPin $visionBuild $visionPatch
+$sdkRelative = 'src/core/cs2_sdk'
+$sdkSource = Join-Path $visionSource $sdkRelative
+$sdkBuild = Join-Path $visionBuild $sdkRelative
+$sdkPin = Invoke-Native 'git' @('-C',$visionSource,'rev-parse',"${visionPin}:$sdkRelative")
+Expand-PinnedSource $sdkSource $sdkPin $sdkBuild
+foreach ($library in 'json','metamod-source','s2sdk','spdlog') {
+    $libRelative = "libraries/$library"
+    $libSource = Join-Path $sdkSource $libRelative
+    $libBuild = Join-Path $sdkBuild $libRelative
+    $libPin = Invoke-Native 'git' @('-C',$sdkSource,'rev-parse',"${sdkPin}:$libRelative")
+    Expand-PinnedSource $libSource $libPin $libBuild
+    if ($library -eq 'metamod-source') {
+        $khook = 'third_party/khook'
+        $khookPin = Invoke-Native 'git' @('-C',$libSource,'rev-parse',"${libPin}:$khook")
+        Expand-PinnedSource (Join-Path $libSource $khook) $khookPin (Join-Path $libBuild $khook)
+    }
+}
+$cmakeArgs = @('-S',$visionBuild,'-B',$visionCompiled,'-A','x64')
+if ($CMakeGenerator) { $cmakeArgs += @('-G',$CMakeGenerator) }
+# Let CMake select its normal installed Visual Studio generator when none was
+# requested. A shell-wide Ninja generator is incompatible with -A x64.
+$oldCMakeGenerator = $env:CMAKE_GENERATOR
+try {
+    $env:CMAKE_GENERATOR = $null
+    Invoke-Native $cmakeExe $cmakeArgs
+} finally { $env:CMAKE_GENERATOR = $oldCMakeGenerator }
+Invoke-Native $cmakeExe @('--build',$visionCompiled,'--config','Release','--parallel')
+$visionDll = 'addons/BotVision/bin/win64/BotVision.dll'
+Require-File (Join-Path $visionCompiled "package/$visionDll")
+[IO.File]::Copy((Join-Path $visionCompiled "package/$visionDll"), (Join-Path $game $visionDll), $true)
 
 Write-Host 'Building and deploying the Qt Panel...'
 $panelWork = Join-Path $work 'panel-source'
@@ -204,6 +257,7 @@ $manifest = [ordered]@{
     panelIncludesLocalChanges = (@(Invoke-Native 'git' @('-C',$panel,'status','--porcelain','--untracked-files=no','--','.')).Count -gt 0)
     qtVersion = $qtVersion; panelSha256 = (Get-Sha $panelExe)
     difficultySha256 = $difficultyHashes; managedPluginSha256 = $pluginHashes; managedPluginSources = $pluginSources
+    botVision = @{ baseCommit = $visionPin; patchSha256 = (Get-Sha $visionPatch); sha256 = (Get-Sha (Join-Path $game $visionDll)) }
 }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stage 'release-manifest.json') -Encoding utf8
 $tempZip = Join-Path $work $zipName

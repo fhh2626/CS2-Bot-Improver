@@ -1,0 +1,164 @@
+diff --git a/BotAimImprover.cs b/BotAimImprover.cs
+index e7bfb54..f2714e5 100644
+--- a/BotAimImprover.cs
++++ b/BotAimImprover.cs
+@@ -109,7 +109,20 @@ public class BotAimImprover : BasePlugin
+     private const string WindowsSignature =
+         "48 8B C4 55 57 48 8D 68 ? 48 81 EC ? ? ? ? 48 8B F9 0F 29 70 ? 8B 89 ? ? ? ? 83 F9 FF";
+ 
++    // CCSBot::IsVisiblePos, same overload as the custom FOV/vision hooks.
++    private const string WindowsVisiblePosition =
++        "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 55 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8D 05 ? ? ? ? 48 C7 45 ? ? ? ? ? 48 89 45 ? ? ? ? ? 0F 10 45 ? 48 8D 05 ? ? ? ? 4C 8B E2";
++    private const string LinuxVisiblePosition =
++        "55 48 8D 05 ? ? ? ? 48 89 E5 41 57 4C 8D BD ? ? ? ? 41 56 41 55 41 54 49 89 CC 53 48 89 FB 48 8D 3D ? ? ? ? 48 81 EC ? ? ? ? 48 89 B5 ? ? ? ? 89 95 ? ? ? ? 4C 89 FA";
++    private MemoryFunctionWithReturn<nint, nint, byte, nint, byte>? _visiblePosition;
+     private MemoryFunctionVoid<IntPtr>? _pickNewAimSpot;
++    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
++    private delegate int RevealQuery(nint target);
++    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
++    private delegate int SampleQuery(nint bot, nint target, nint output);
++    private nint _visionLibrary;
++    private RevealQuery? _isRevealed;
++    private SampleQuery? _getVisibleSample;
+     // Cache: CCSBot* -> bot's UserId .
+     // Cleared on round_start and per-bot on disconnect.
+     private readonly ConcurrentDictionary<IntPtr, int> _botToControllerUserId = new();
+@@ -139,6 +152,15 @@ public class BotAimImprover : BasePlugin
+     {
+         bool win = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+ 
++        try
++        {
++            _visiblePosition = new(win ? WindowsVisiblePosition : LinuxVisiblePosition);
++            if (_visiblePosition.Handle == 0) _visiblePosition = null;
++        }
++        catch { _visiblePosition = null; }
++        if (_visiblePosition == null)
++            Logger.LogWarning("[BotAimImprover] IsVisiblePos is unavailable. Keeping native aim points.");
++
+         try
+         {
+             // Reject missing fields before installing a hook that can write native memory.
+@@ -165,6 +187,8 @@ public class BotAimImprover : BasePlugin
+             return;
+         }
+ 
++        LoadVisionBridge(win);
++
+         RegisterEventHandler<EventRoundStart>((_, _) =>
+         {
+             _botToControllerUserId.Clear();
+@@ -218,6 +242,33 @@ public class BotAimImprover : BasePlugin
+     {
+         try { _pickNewAimSpot?.Unhook(OnPickNewAimSpotPost, HookMode.Post); }
+         catch { /* ignore */ }
++        _isRevealed = null;
++        _getVisibleSample = null;
++        if (_visionLibrary != 0) NativeLibrary.Free(_visionLibrary);
++        _visionLibrary = 0;
++    }
++
++    private void LoadVisionBridge(bool windows)
++    {
++        try
++        {
++            var path = Path.GetFullPath(Path.Combine(Server.GameDirectory, "addons", "BotVision", "bin",
++                windows ? "win64" : "linuxsteamrt64", windows ? "BotVision.dll" : "BotVision.so"));
++            if (!NativeLibrary.TryLoad(path, out _visionLibrary)) return;
++            if (NativeLibrary.TryGetExport(_visionLibrary, "BotVision_IsTargetRevealed", out nint reveal))
++                _isRevealed = Marshal.GetDelegateForFunctionPointer<RevealQuery>(reveal);
++            if (NativeLibrary.TryGetExport(_visionLibrary, "BotVision_GetVisibleAimSample", out nint sample))
++                _getVisibleSample = Marshal.GetDelegateForFunctionPointer<SampleQuery>(sample);
++        }
++        catch (Exception ex) { Logger.LogWarning(ex, "[BotAimImprover] BotVision sample bridge unavailable."); }
++    }
++
++    private unsafe bool TryGetVisibleSample(nint bot, nint target, out System.Numerics.Vector3 point)
++    {
++        var value = default(System.Numerics.Vector3);
++        bool found = _getVisibleSample?.Invoke(bot, target, (nint)(&value)) == 1;
++        point = value;
++        return found && float.IsFinite(value.X) && float.IsFinite(value.Y) && float.IsFinite(value.Z);
+     }
+ 
+     // ============================================================
+@@ -239,7 +290,7 @@ public class BotAimImprover : BasePlugin
+ 
+             // 1) Gate: enemy must be generally visible before we
+             //    spend any raytraces. Otherwise the native used last-known position.
+-            if (!bot.IsEnemyVisible)
++            if (!bot.IsEnemyVisible || _visiblePosition == null)
+                 return HookResult.Continue;
+ 
+             // 2) Resolve enemy pawn from m_enemy CHandle.
+@@ -276,26 +327,39 @@ public class BotAimImprover : BasePlugin
+             // 5) Walk the priority order and raytrace each point from the bot's
+             // eye; the first visible point wins.
+             int chosenIdx = -1;
++            bool revealed = _isRevealed?.Invoke(enemyPawn.Handle) == 1;
+             float rx = 0f, ry = 0f, rz = 0f;
+             foreach (int idx in order)
+             {
+                 if (!TryComputePartPos(enemyPawn, idx, out float x, out float y, out float z))
+                     continue;
+-                if (!PointVisibleFromEye(botEye, x, y, z))
++                if (!PointVisibleFromEye(pCCSBot, enemyPawn.Handle, revealed, botEye, x, y, z))
+                     continue;
+                 chosenIdx = idx;
+                 rx = x; ry = y; rz = z;
+                 break;
+             }
++            var targetSpot = bot.TargetSpot;
+             if (chosenIdx < 0)
+-                return HookResult.Continue;
++            {
++                // The engine's default body spot need not be the sample it saw.
++                if (PointVisibleFromEye(pCCSBot, enemyPawn.Handle, revealed, botEye, targetSpot.X, targetSpot.Y, targetSpot.Z))
++                    return HookResult.Continue;
++                if (TryGetVisibleSample(pCCSBot, enemyPawn.Handle, out var sample))
++                    (rx, ry, rz) = (sample.X, sample.Y, sample.Z);
++                else
++                {
++                    // No live point was verified. Aim where the native nonvisible path would.
++                    var last = bot.LastEnemyPosition;
++                    (rx, ry, rz) = (last.X, last.Y, last.Z);
++                }
++            }
+ 
+             // 6) Overwrite only m_targetSpot.xyz.
+-            var targetSpot = bot.TargetSpot;
+             targetSpot.X = rx; targetSpot.Y = ry; targetSpot.Z = rz;
+ 
+             // One-time confirmation that the override path actually runs end-to-end.
+-            if (!_firstOverrideLogged)
++            if (chosenIdx >= 0 && !_firstOverrideLogged)
+             {
+                 _firstOverrideLogged = true;
+                 Logger.LogInformation(
+@@ -392,16 +456,23 @@ public class BotAimImprover : BasePlugin
+     }
+ 
+     // World-only LoS test from eye to target point, true if unobstructed (>= 0.999)
+-    private bool PointVisibleFromEye(Vector eye, float tx, float ty, float tz)
++    private unsafe bool PointVisibleFromEye(nint bot, nint target, bool revealed, Vector eye, float tx, float ty, float tz)
+     {
++        if (_visiblePosition == null) return false;
+         try
+         {
+             var end = new Vector(tx, ty, tz);
+             var opts = new TraceOptions { InteractsWith = Masks.SolidBrushOnly };
+             var res = Trace.TraceEndShape(eye, end, options: opts);
+-            return res.Fraction >= 0.999f;
++            if (res.Fraction < 0.999f) return false;
++            // Explicit defuse/manual reveals ignore smoke only, not the world brush trace.
++            if (revealed) return true;
++            // Keep all installed smoke hooks: a visible player does not imply
++            // that a different derived point on that player is visible as well.
++            var point = new System.Numerics.Vector3(tx, ty, tz);
++            return _visiblePosition.Invoke(bot, (nint)(&point), 0, target, bypasshook: false) != 0;
+         }
+-        catch { return true; }
++        catch { return false; }
+     }
+ 
+ }

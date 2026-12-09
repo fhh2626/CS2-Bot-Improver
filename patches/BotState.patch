@@ -1,0 +1,189 @@
+diff --git a/BotFovHooks.cs b/BotFovHooks.cs
+index b340f09..fcc9d09 100644
+--- a/BotFovHooks.cs
++++ b/BotFovHooks.cs
+@@ -10,7 +10,12 @@ internal sealed class BotFovHooks : IDisposable
+     private readonly MemoryFunctionWithReturn<nint, nint, byte, nint, byte> player, position;
+     private readonly Func<nint, BotViewFrustum?> getView;
+     private readonly Action<Exception> fault;
+-    private readonly BotFovQueryContext context = new();
++    private sealed record Scan(nint Bot, nint Target, nint Parts, byte TestFov, BotViewFrustum? View)
++    {
++        internal bool Pending = true;
++    }
++
++    private Scan? playerScan;
+     private bool playerHooked, positionHooked;
+     private readonly int thread = Environment.CurrentManagedThreadId;
+     internal bool Failed { get; private set; }
+@@ -36,25 +41,41 @@ internal sealed class BotFovHooks : IDisposable
+         catch { Dispose(); throw; }
+     }
+ 
+-    private bool Ready => !Failed && playerHooked && positionHooked && Environment.CurrentManagedThreadId == thread;
++    private bool OnGameThread => Environment.CurrentManagedThreadId == thread;
++    private bool Ready => !Failed && playerHooked && positionHooked;
+ 
+     private HookResult OnPlayer(DynamicHook hook)
+     {
+-        if (!Ready || hook.GetParam<byte>(2) == 0) return HookResult.Continue;
++        if (!OnGameThread) return HookResult.Continue;
+         bool owned = false;
+         try
+         {
+-            nint bot = hook.GetParam<nint>(0);
+-            if (getView(bot) is not { } view) return HookResult.Continue;
++            nint bot = hook.GetParam<nint>(0), target = hook.GetParam<nint>(1), parts = hook.GetParam<nint>(3);
++            byte testFov = hook.GetParam<byte>(2);
++            Scan? outer = playerScan;
++            if (outer is { Pending: true } && outer.Bot == bot && outer.Target == target &&
++                outer.Parts == parts && outer.TestFov == testFov)
++            {
++                outer.Pending = false;
++                return HookResult.Continue;
++            }
++
++            BotViewFrustum? view = Ready && testFov != 0 ? getView(bot) : null;
++            // A nested deliberate no-FOV scan must not inherit the outer frustum.
++            if (view == null && (outer?.View == null || outer.Bot != bot)) return HookResult.Continue;
++            var scan = new Scan(bot, target, parts, view.HasValue ? (byte)0 : testFov, view);
+             owned = true;
+-            using var scope = context.Enter(bot, view);
+-            // Retain native target validation, distance limits, sample order and
+-            // output part mask. Only the old center/point FOV test is replaced.
+-            nint parts = hook.GetParam<nint>(3);
+-            byte result = player.Invoke(bot, hook.GetParam<nint>(1), 0, parts, bypasshook: true);
+-            // A nested point failure disables future hooks, but this in-flight
+-            // player query already bypassed native FOV and must fail closed.
+-            if (Failed) { result = 0; if (parts != 0) Marshal.WriteByte(parts, 0); }
++            playerScan = scan;
++            byte result;
++            try
++            {
++                // Re-enter the shared hook chain, not the original trampoline.
++                // The inner scan runs BotVision; the outer scan has no original result.
++                result = player.Invoke(bot, target, scan.TestFov, parts, bypasshook: false);
++            }
++            finally { playerScan = outer; }
++
++            if (view.HasValue && Failed) { result = 0; if (parts != 0) Marshal.WriteByte(parts, 0); }
+             hook.SetReturn(result);
+             return HookResult.Handled;
+         }
+@@ -63,19 +84,25 @@ internal sealed class BotFovHooks : IDisposable
+ 
+     private HookResult OnPosition(DynamicHook hook)
+     {
+-        if (!Ready) return HookResult.Continue;
++        if (!OnGameThread) return HookResult.Continue;
+         bool owned = false;
+         try
+         {
+             nint bot = hook.GetParam<nint>(0);
+-            if (!context.TryGet(bot, out var view))
++            BotViewFrustum view;
++            if (playerScan is { } scan && scan.Bot == bot && scan.View is { } scoped)
++            {
++                owned = true;
++                if (Failed) { hook.SetReturn((byte)0); return HookResult.Handled; }
++                view = scoped;
++            }
++            else
+             {
+-                // Native callers deliberately using testFov=false (including
+-                // sound investigation/objective LOS) retain that contract.
+-                if (hook.GetParam<byte>(2) == 0 || getView(bot) is not { } direct) return HookResult.Continue;
++                // Deliberate no-FOV calls (sound investigation/objective LOS) keep that contract.
++                if (!Ready || hook.GetParam<byte>(2) == 0 || getView(bot) is not { } direct) return HookResult.Continue;
+                 view = direct;
++                owned = true;
+             }
+-            owned = true;
+             nint point = hook.GetParam<nint>(1);
+             PointsTested++;
+             if (point == 0 || !view.Contains(Marshal.PtrToStructure<Vector3>(point)))
+@@ -84,11 +111,9 @@ internal sealed class BotFovHooks : IDisposable
+                 hook.SetReturn((byte)0);
+                 return HookResult.Handled;
+             }
+-            // Inside the frustum is not proof of visibility. The engine still
+-            // checks blindness, smoke and occlusion and supplies the result.
+-            byte result = position.Invoke(bot, point, 0, hook.GetParam<nint>(3), bypasshook: true);
+-            hook.SetReturn(result);
+-            return HookResult.Handled;
++            // The remaining hooks and the engine still check blindness, smoke and walls.
++            if (hook.GetParam<byte>(2) != 0) hook.SetParam(2, (byte)0);
++            return HookResult.Continue;
+         }
+         catch (Exception ex) { return Fail(hook, ex, owned); }
+     }
+@@ -96,7 +121,6 @@ internal sealed class BotFovHooks : IDisposable
+     private HookResult Fail(DynamicHook hook, Exception ex, bool owned)
+     {
+         Failed = true; fault(ex);
+-        // Never retry a query or let its nested no-FOV call bypass both gates.
+         if (!owned) return HookResult.Continue;
+         hook.SetReturn((byte)0);
+         return HookResult.Handled;
+diff --git a/BotState.Lifecycle.cs b/BotState.Lifecycle.cs
+index c60d7ed..aaf5e3c 100644
+--- a/BotState.Lifecycle.cs
++++ b/BotState.Lifecycle.cs
+@@ -20,7 +20,6 @@ public partial class BotState
+         LoadCustomFov();
+         RegisterListener<Listeners.OnMapEnd>(ClearFovObservers);
+         RegisterEventHandler<EventRoundStart>(OnRoundStart);
+-        RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
+         RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
+         RegisterEventHandler<EventRoundFreezeEnd>(OnRoundFreezeEnd);
+         RegisterEventHandler<EventPlayerBlind>(OnPlayerBlind);
+diff --git a/BotState.SmokeReveal.cs b/BotState.SmokeReveal.cs
+index dfa1182..d091c71 100644
+--- a/BotState.SmokeReveal.cs
++++ b/BotState.SmokeReveal.cs
+@@ -6,7 +6,6 @@ namespace BotState;
+ public partial class BotState
+ {
+ 
+-    private const float HurtRevealSeconds = 0.8f;
+     private const float DefuseRevealSeconds = 1.5f;
+     private const float DefuseHiddenSeconds = 3.5f;
+ 
+@@ -16,27 +15,7 @@ public partial class BotState
+     private CounterStrikeSharp.API.Modules.Timers.Timer? _defuseRevealTimer = null;
+ 
+     private readonly Dictionary<int, float> _revealUntil = new();
+-    //---------------------------------------------------------------------------------------
+-    // Reveals whoever hurt a Bot to every Bot through smoke for 1 second.
+-    // Further damage from the same source only pushes the window out. Windows never stack.
+-    private HookResult OnPlayerHurt(EventPlayerHurt @event, GameEventInfo _)
+-    {
+-        try
+-        {
+-            var victim = @event.Userid;
+-            if (victim == null || !victim.IsValid || !victim.IsBot) return HookResult.Continue;
+-
+-            // World damage has no attacker, and self damage is nobody hurting
+-            // anyone else.
+-            var attacker = @event.Attacker;
+-            if (attacker == null || !attacker.IsValid || attacker.Slot == victim.Slot)
+-                return HookResult.Continue;
+-
+-            RevealThroughSmoke(attacker.Slot, HurtRevealSeconds);
+-        }
+-        catch { }
+-        return HookResult.Continue;
+-    }
++    // Damage reactions are left to the engine. Only the defuse cycle requests a reveal.
+     //---------------------------------------------------------------------------------------
+     // Hands one player slot to BotVision and extends its reveal window.
+     private void RevealThroughSmoke(int slot, float seconds)
+@@ -92,7 +71,7 @@ public partial class BotState
+         _defuseRevealTimer?.Kill();
+         _defuseRevealTimer = null;
+ 
+-        // Keep the reveal only when damage extended it past the defuse window
++        // End the reveal associated with this defuse window.
+         if (_defuserSlot >= 0 &&
+             _revealUntil.TryGetValue(_defuserSlot, out float until) &&
+             until <= _defuseRevealUntil)

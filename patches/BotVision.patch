@@ -1,0 +1,309 @@
+diff --git a/src/features/smoke/SmokeReacquire.h b/src/features/smoke/SmokeReacquire.h
+new file mode 100644
+index 0000000..8def1f1
+--- /dev/null
++++ b/src/features/smoke/SmokeReacquire.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++namespace cs2bv::smoke_vision {
++// Tracks a single observer/target pair. Samples of individual body parts never
++// advance this timer; only the final result of a player visibility query does.
++struct SmokeReacquire
++{
++    static constexpr float kConfirmSeconds = 0.12F;
++    static constexpr float kEvidenceSeconds = 0.65F;
++
++    bool Hold(uint64_t pair, float now, bool visible, bool smokeBlocked)
++    {
++        if (!std::isfinite(now) || now < 0.0F) return false;
++        if (pair != pair_ || now < observedAt_ || now - observedAt_ > kEvidenceSeconds)
++        {
++            *this = {};
++            pair_ = pair;
++        }
++        observedAt_ = now;
++        if (!visible)
++        {
++            clearSince_ = -1.0F;
++            if (smokeBlocked) blockedAt_ = now;
++            return false;
++        }
++        if (clearSince_ < 0.0F)
++        {
++            // A peek interrupted by a wall or FOV miss cannot refresh smoke evidence.
++            if (blockedAt_ < 0.0F || now - blockedAt_ > kEvidenceSeconds) return false;
++            clearSince_ = now;
++        }
++        if (now - clearSince_ < kConfirmSeconds) return true;
++        clearSince_ = blockedAt_ = -1.0F;
++        return false;
++    }
++
++  private:
++    uint64_t pair_ = 0;
++    float observedAt_ = -1.0F;
++    float blockedAt_ = -1.0F;
++    float clearSince_ = -1.0F;
++};
++} // namespace cs2bv::smoke_vision
+diff --git a/src/features/smoke/SmokeVision.cpp b/src/features/smoke/SmokeVision.cpp
+index 8587e96..ffedec5 100644
+--- a/src/features/smoke/SmokeVision.cpp
++++ b/src/features/smoke/SmokeVision.cpp
+@@ -4,6 +4,7 @@
+ // Smoke visibility hooks and per-bot threshold state
+ 
+ #include "SmokeVision.h"
++#include "SmokeReacquire.h"
+ 
+ #include "features/bullet/BulletVision.h"
+ #include "features/he/HeVision.h"
+@@ -17,6 +18,7 @@
+ #include <nlohmann/json.hpp>
+ #include <tier0/dbg.h>
+ #include <entityhandle.h>
++#include <entity2/entityinstance.h>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -46,7 +48,8 @@ constexpr int kDefaultThreshold = INT_MIN;
+ 
+ GetSmokeDensityInLineFn g_getSmokeDensityInLine = nullptr;
+ cs2_sdk::hooks::NativeHook<bool, void*, const void*, const void*> g_smokeHook;
+-cs2_sdk::hooks::NativeHook<int64_t, int64_t, int64_t, char, void*> g_visiblePosHook;
++// IsVisiblePos returns a byte in AL, including CSS pre-hook overrides.
++cs2_sdk::hooks::NativeHook<unsigned char, int64_t, int64_t, char, void*> g_visiblePosHook;
+ cs2_sdk::hooks::NativeHook<bool, int64_t, void*, char, unsigned char*> g_visiblePlayerHook;
+ void** g_autoListHead = nullptr;
+ 
+@@ -68,9 +71,33 @@ std::atomic<unsigned int> g_lastControllerHandle{ 0 };
+ std::atomic<uint64_t> g_lastPawnPointer{ 0 };
+ std::atomic<uint64_t> g_revealMask{ 0 };
+ std::atomic<unsigned int> g_revealHandles[kMaxBots];
+-thread_local bool g_currentPlayerRevealed = false;
+-thread_local std::vector<int> g_thresholdFrames;
+-thread_local std::vector<bool> g_revealFrames;
++using PlayerVisibleFn = bool(CS2_SDK_FASTCALL*)(int64_t, void*, char, unsigned char*);
++PlayerVisibleFn g_playerVisibleEntry = nullptr;
++struct AimProbe
++{
++    int64_t bot;
++    void* target;
++    float* out;
++    bool found = false;
++};
++struct PlayerScan
++{
++    bool revealed;
++    bool combat;
++    AimProbe* aim;
++    bool smokeBlocked = false;
++};
++struct PositionScan
++{
++    int previousThreshold;
++    bool smokeRejected = false;
++};
++thread_local std::vector<PositionScan> g_positionScans;
++thread_local std::vector<PlayerScan> g_playerScans;
++thread_local AimProbe* g_aimProbe = nullptr;
++thread_local bool g_smokeOnlyProbe = false;
++thread_local std::array<SmokeReacquire, kMaxBots * kMaxBots> g_smokeReacquire;
++thread_local float g_recentSmokeObservation = -1.0F;
+ 
+ struct BotThresholdCacheEntry
+ {
+@@ -327,10 +354,10 @@ int CachedThresholdFromBot(int64_t bot)
+ }
+ 
+ // Stamps a bot-specific threshold for this visibility invocation.
+-KHook::Return<int64_t> HookedIsVisiblePos(int64_t self, int64_t, char, void*) noexcept
++KHook::Return<unsigned char> HookedIsVisiblePos(int64_t self, int64_t, char, void*) noexcept
+ {
+     g_isVisiblePosCalls.fetch_add(1, std::memory_order_relaxed);
+-    g_thresholdFrames.push_back(g_currentBotThresholdMilli);
++    g_positionScans.push_back({ g_currentBotThresholdMilli, false });
+     if (g_smokeMode.load(std::memory_order_relaxed) == 1 || g_botThresholdOverrideCount.load(std::memory_order_relaxed) == 0)
+     {
+         return { KHook::Action::Ignore };
+@@ -340,36 +367,100 @@ KHook::Return<int64_t> HookedIsVisiblePos(int64_t self, int64_t, char, void*) no
+     return { KHook::Action::Ignore };
+ }
+ 
+-// Restores the enclosing threshold after the native visibility check.
+-KHook::Return<int64_t> IsVisiblePosPost(int64_t, int64_t, char, void*) noexcept
++KHook::Return<unsigned char> IsVisiblePosPost(int64_t bot, int64_t point, char testFov, void* ignore) noexcept
+ {
+-    g_currentBotThresholdMilli = g_thresholdFrames.back();
+-    g_thresholdFrames.pop_back();
++    const PositionScan position = g_positionScans.back();
++    g_positionScans.pop_back();
++    if (!g_playerScans.empty())
++    {
++        // Only the native scan can supply an exact visible sample. CSS FOV
++        // rejections and third-party overrides must not create sample evidence.
++        const auto* original = static_cast<const unsigned char*>(KHook::GetOriginalValuePtr());
++        const auto* result = static_cast<const unsigned char*>(KHook::GetCurrentValuePtr());
++        if (auto* probe = g_playerScans.back().aim; probe && probe->bot == bot && !probe->found &&
++            original && *original && result && *result && point)
++        {
++            std::memcpy(probe->out, reinterpret_cast<const void*>(point), 3 * sizeof(float));
++            probe->found = true;
++        }
++        if (position.smokeRejected && original && !*original && !g_playerScans.back().smokeBlocked)
++        {
++            // The engine checks smoke before walls. Repeat just this point's
++            // native trace with smoke ignored, without publishing visibility.
++            g_smokeOnlyProbe = true;
++            const bool clearWithoutSmoke = g_visiblePosHook.CallOriginal(bot, point, testFov, ignore) != 0;
++            g_smokeOnlyProbe = false;
++            g_playerScans.back().smokeBlocked = clearWithoutSmoke;
++        }
++    }
++    g_currentBotThresholdMilli = position.previousThreshold;
+     return { KHook::Action::Ignore };
+ }
+ 
+-// Stamps target reveal state around one complete player visibility scan
+-KHook::Return<bool> HookedIsVisiblePlayer(int64_t self, void* player, char testFov, unsigned char* visibleParts) noexcept
++// Combat callers request the body-part mask. Boolean-only probes (including
++// our own sample lookup) must neither consume nor suppress combat visibility.
++KHook::Return<bool> HookedIsVisiblePlayer(int64_t bot, void* player, char, unsigned char* parts) noexcept
+ {
+-    g_revealFrames.push_back(g_currentPlayerRevealed);
+-    const uint64_t revealMask = g_revealMask.load(std::memory_order_acquire);
+-    if (revealMask != 0) g_currentPlayerRevealed = IsRevealedPlayer(player, revealMask);
++    const uint64_t mask = g_revealMask.load(std::memory_order_acquire);
++    AimProbe* aim = g_aimProbe && g_aimProbe->bot == bot && g_aimProbe->target == player ? g_aimProbe : nullptr;
++    g_playerScans.push_back({ IsRevealedPlayer(player, mask), parts != nullptr && !aim, aim });
+     return { KHook::Action::Ignore };
+ }
+ 
+-// Restores reveal state even if another consumer superseded the original scan.
+-KHook::Return<bool> IsVisiblePlayerPost(int64_t, void*, char, unsigned char*) noexcept
++// Resolve the slots and pawn handles. Slots index the fixed-size table; the
++// serial-bearing handles prevent the timer carrying over to replacement pawns.
++int ObservationSlot(void* pawn, uint32_t& identity)
+ {
+-    g_currentPlayerRevealed = g_revealFrames.back();
+-    g_revealFrames.pop_back();
+-    return { KHook::Action::Ignore };
++    if (!pawn || g_controllerHandleOffset < 0) return -1;
++    uint32_t controller = 0;
++    if (!memory::Read(pawn, g_controllerHandleOffset, controller, memory::FailureDomain::Bot) ||
++        controller == 0U || controller == 0xFFFFFFFFU) return -1;
++    const int slot = CEntityHandle(controller).GetEntryIndex() - 1;
++    if (slot < 0 || slot >= kMaxBots) return -1;
++    const auto handle = static_cast<CEntityInstance*>(pawn)->GetRefEHandle();
++    if (!handle.IsValid()) return -1;
++    identity = handle.ToInt();
++    return slot;
++}
++
++KHook::Return<bool> IsVisiblePlayerPost(int64_t bot, void* player, char, unsigned char* visibleParts) noexcept
++{
++    const PlayerScan scan = g_playerScans.back();
++    g_playerScans.pop_back();
++    if (!scan.combat || scan.revealed || !IsVolumeMode() || !g_getSmokeDensityInLine || !bot || g_playerInBotOffset <= 0)
++        return { KHook::Action::Ignore };
++    const auto* visible = static_cast<const bool*>(KHook::GetOriginalValuePtr());
++    if (!visible) return { KHook::Action::Ignore };
++
++    const float now = game_time::Now();
++    if (now < g_recentSmokeObservation) g_recentSmokeObservation = -1.0F;
++    if (scan.smokeBlocked && !*visible) g_recentSmokeObservation = now;
++    else if (g_recentSmokeObservation < 0.0F || now - g_recentSmokeObservation > SmokeReacquire::kEvidenceSeconds)
++        return { KHook::Action::Ignore };
++
++    void* pawn = nullptr;
++    if (!memory::Read(reinterpret_cast<const void*>(bot), g_playerInBotOffset, pawn, memory::FailureDomain::Bot))
++        return { KHook::Action::Ignore };
++    uint32_t observerHandle = 0, targetHandle = 0;
++    const int observer = ObservationSlot(pawn, observerHandle);
++    const int target = ObservationSlot(player, targetHandle);
++    if (observer < 0 || target < 0 || observer == target) return { KHook::Action::Ignore };
++
++    auto& state = g_smokeReacquire[static_cast<size_t>(observer * kMaxBots + target)];
++    const uint64_t pair = (static_cast<uint64_t>(observerHandle) << 32) | targetHandle;
++    if (!state.Hold(pair, now, *visible, scan.smokeBlocked)) return { KHook::Action::Ignore };
++    // Keep this pending scan eligible even if the last dense sample ages out.
++    g_recentSmokeObservation = now;
++    if (visibleParts) *visibleParts = 0;
++    return { KHook::Action::Supersede, false };
+ }
+ 
+ // Replaces binary smoke visibility with density and hole checks
+ KHook::Return<bool> HookedIsVisibleThroughSmoke(void* self, const void* from, const void* to) noexcept
+ {
++    if (g_smokeOnlyProbe) return { KHook::Action::Supersede, true };
+     g_hitCount.fetch_add(1, std::memory_order_relaxed);
+-    if (g_currentPlayerRevealed) return { KHook::Action::Supersede, true };
++    if (!g_playerScans.empty() && g_playerScans.back().revealed) return { KHook::Action::Supersede, true };
+ 
+     if (!IsVolumeMode() || !from || !to || !g_getSmokeDensityInLine)
+     {
+@@ -388,12 +479,41 @@ KHook::Return<bool> HookedIsVisibleThroughSmoke(void* self, const void* from, co
+     const float threshold = thresholdMilli * 0.001F;
+     const float adjustedDensity = BlocksSight(density, threshold) ? AdjustClientDensity(fromValues, toValues, density) : density;
+     const bool blocked = BlocksSight(adjustedDensity, threshold);
+-    if (blocked) g_blockedCount.fetch_add(1, std::memory_order_relaxed);
++    if (blocked)
++    {
++        g_blockedCount.fetch_add(1, std::memory_order_relaxed);
++        if (!g_positionScans.empty() && !g_playerScans.empty() && g_playerScans.back().combat && !g_playerScans.back().smokeBlocked)
++            g_positionScans.back().smokeRejected = true;
++    }
+     return { KHook::Action::Supersede, !blocked };
+ }
+ 
+ } // namespace
+ 
++#ifdef _WIN32
++#define BV_AIM_EXPORT extern "C" __declspec(dllexport)
++#else
++#define BV_AIM_EXPORT extern "C" __attribute__((visibility("default")))
++#endif
++
++BV_AIM_EXPORT int BotVision_IsTargetRevealed(void* player) noexcept
++{
++    return g_playerVisibleEntry && IsRevealedPlayer(player, g_revealMask.load(std::memory_order_acquire)) ? 1 : 0;
++}
++
++BV_AIM_EXPORT int BotVision_GetVisibleAimSample(int64_t bot, void* target, float* output) noexcept
++{
++    if (!g_playerVisibleEntry || !g_visiblePosHook.Active() || !bot || !target || !output || g_aimProbe) return 0;
++    AimProbe probe{ bot, target, output };
++    g_aimProbe = &probe;
++    // Run the usual FOV and smoke hooks with no combat state mutation.
++    const bool visible = g_playerVisibleEntry(bot, target, 1, nullptr);
++    g_aimProbe = nullptr;
++    return visible && probe.found ? 1 : 0;
++}
++
++#undef BV_AIM_EXPORT
++
+ // Installs required and optional smoke hooks
+ bool Install(const nlohmann::json& gamedata, const cs2_sdk::modules::ModuleInfo& serverModule, char* error, size_t maxLength)
+ {
+@@ -466,12 +586,17 @@ bool Install(const nlohmann::json& gamedata, const cs2_sdk::modules::ModuleInfo&
+             reason = "IsVisiblePlayer hook failed";
+         BV_LOG_WARN("Reveal disabled: %s", reason);
+     }
++    else
++    {
++        g_playerVisibleEntry = reinterpret_cast<PlayerVisibleFn>(visiblePlayerTarget);
++    }
+     return true;
+ }
+ 
+ // Removes the smoke hooks and resolved runtime pointers
+ void Remove()
+ {
++    g_playerVisibleEntry = nullptr;
+     g_visiblePlayerHook.Remove();
+     g_visiblePosHook.Remove();
+     g_smokeHook.Remove();
