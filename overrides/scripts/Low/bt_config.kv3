@@ -12,7 +12,7 @@
 		aim_target_acquisition_angle_lerp_bias = 0.5
 		aim_target_tracking_lerp_time = 0.15
 		aim_target_tracking_lerp_time_deviation = 0.05
-		aim_target_tracking_focus_interval = 0.1
+		aim_target_tracking_focus_interval = 0.14
 		aim_target_tracking_focus_interval_deviation = 0.05
 		aim_target_tracking_angle_lerp_bias = 0.5
 		aim_ready_angle_tolerance = 3.0
@@ -29,7 +29,7 @@
 		look_around_lerp_time_deviation = 0.05
 		look_around_lerp_bias = 0.5
 
-		reaction_time = 0.05
+		reaction_time = 0.15
 
 		combat_crouch_chance = 0.3
 		combat_dodge_command_duration = 0.95

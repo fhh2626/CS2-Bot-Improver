@@ -1,0 +1,7 @@
+# 构建产物与缓存
+build/
+dist/
+.xmake/
+
+# 本地 Qt 运行库（由 bootstrap_qt.ps1 下载到项目内时）
+Qt6/

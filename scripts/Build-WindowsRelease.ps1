@@ -1,7 +1,7 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [string]$PanelSource = (Join-Path $PSScriptRoot '../../CS2BotPanel'),
+    [string]$PanelSource = (Join-Path $PSScriptRoot '../tools/CS2BotPanel'),
     [string]$QtDir = $env:QTDIR,
     [string]$DotNet = 'dotnet',
     [string]$Xmake = 'xmake',
@@ -106,12 +106,24 @@ Write-Host 'Building BotBuy and NadeSystem against the release dependencies...'
 $sharedApi = Join-Path $game 'addons/counterstrikesharp/shared/BotControllerApi/BotControllerApi.dll'
 Require-File $sharedApi
 $pluginHashes = [ordered]@{}
+$pluginSources = [ordered]@{}
 foreach ($plugin in 'BotBuy','NadeSystem') {
     $relative = "addons/counterstrikesharp/plugins/$plugin"
     $pluginSource = Join-Path $repo $relative
     $buildSource = Join-Path $work "source/$plugin"
     $buildOutput = Join-Path $work "compiled/$plugin"
-    Copy-Tracked $pluginSource $buildSource @('*.cs','*.csproj')
+    $patch = Join-Path $repo "patches/$plugin.patch"
+    Require-File $patch
+    # Use the upstream gitlink, not a possibly modified or detached submodule checkout.
+    $pin = Invoke-Native 'git' @('-C',$repo,'rev-parse',":$relative")
+    $pluginGitDir = Invoke-Native 'git' @('-C',$pluginSource,'rev-parse','--absolute-git-dir')
+    $archive = Join-Path $work "source-$plugin.zip"
+    $gitOptions = @('-c','core.autocrlf=false','-c','core.eol=lf',"--git-dir=$pluginGitDir")
+    Invoke-Native 'git' ($gitOptions + @('archive','--format=zip',"--output=$archive",$pin))
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $buildSource)
+    # Explicit work tree keeps apply isolated even when -WorkRoot is inside a repository.
+    Invoke-Native 'git' ($gitOptions + @('-C',$buildSource,"--work-tree=$buildSource",'apply','--whitespace=nowarn',$patch))
+    $pluginSources[$plugin] = @{ baseCommit = $pin; patchSha256 = (Get-Sha $patch) }
     $argsForBuild = @('build',(Join-Path $buildSource "$plugin.csproj"),'-c','Release','-o',$buildOutput)
     if ($plugin -eq 'NadeSystem') { $argsForBuild += "-p:BotControllerApiPath=$sharedApi" }
     Invoke-Native $dotnetExe $argsForBuild
@@ -188,9 +200,10 @@ $manifest = [ordered]@{
     repoHead = (Invoke-Native 'git' @('-C',$repo,'rev-parse','HEAD'))
     repoIncludesLocalChanges = (@(Invoke-Native 'git' @('-C',$repo,'status','--porcelain')).Count -gt 0)
     panelHead = (Invoke-Native 'git' @('-C',$panel,'rev-parse','HEAD'))
-    panelIncludesLocalChanges = (@(Invoke-Native 'git' @('-C',$panel,'status','--porcelain','--untracked-files=no')).Count -gt 0)
+    panelSourcePrefix = (Invoke-Native 'git' @('-C',$panel,'rev-parse','--show-prefix'))
+    panelIncludesLocalChanges = (@(Invoke-Native 'git' @('-C',$panel,'status','--porcelain','--untracked-files=no','--','.')).Count -gt 0)
     qtVersion = $qtVersion; panelSha256 = (Get-Sha $panelExe)
-    difficultySha256 = $difficultyHashes; managedPluginSha256 = $pluginHashes
+    difficultySha256 = $difficultyHashes; managedPluginSha256 = $pluginHashes; managedPluginSources = $pluginSources
 }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stage 'release-manifest.json') -Encoding utf8
 $tempZip = Join-Path $work $zipName

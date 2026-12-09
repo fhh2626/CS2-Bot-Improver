@@ -1,0 +1,1378 @@
+diff --git a/NadeSystem.cs b/NadeSystem.cs
+index f60444c..2fc7d55 100644
+--- a/NadeSystem.cs
++++ b/NadeSystem.cs
+@@ -25,7 +25,7 @@ namespace NadeSystem;
+ public partial class NadeSystemPlugin : BasePlugin
+ {
+     public override string ModuleName    => "NadeSystem";
+-    public override string ModuleVersion => "1.2.3";
++    public override string ModuleVersion => "1.2.4";
+     public override string ModuleAuthor  => "ed0ard & XBribo & unicbm";
+ 
+     // grenades folder lives inside the plugin directory
+@@ -40,7 +40,7 @@ public partial class NadeSystemPlugin : BasePlugin
+     // ── State ──────────────────────────────────────────────────
+     private List<GrenadeData>     _db                = new();
+     private List<CooldownEntry>   _cooldowns         = new();
+-    private HashSet<uint>         _replayBots        = new();
++    private readonly Dictionary<uint, float> _replayUntil = new();
+     private HashSet<uint>         _smokeCooldownBots = new();
+     private int                   _tick              = 0;
+     private bool                  _roundOver         = false;
+@@ -56,6 +56,7 @@ public partial class NadeSystemPlugin : BasePlugin
+     private bool _defuseSmokeUsed    = false;
+     private bool _defuseFlashUsed    = false;
+     private bool _plantSmokeUsed     = false;
++    private readonly Dictionary<uint, float> _botLastFireDamage = new();
+     // key = TeamNum (2=T, 3=CT)
+     private Dictionary<int, RoundCounter> _roundCountByTeam = new();
+     // Less Mode: per-bot round throw counter (key = bot Index)
+diff --git a/NadeSystem.csproj b/NadeSystem.csproj
+index a732c84..700c448 100644
+--- a/NadeSystem.csproj
++++ b/NadeSystem.csproj
+@@ -11,6 +11,10 @@
+ 
+   <ItemGroup>
+     <PackageReference Include="CounterStrikeSharp.API" Version="1.0.378" />
++    <ProjectReference Condition="'$(BotControllerApiPath)' == ''"
++                      Include="../../../BotController/csharp/BotControllerApi/BotControllerApi.csproj" Private="false" />
++    <Reference Condition="'$(BotControllerApiPath)' != ''" Include="BotControllerApi"
++               HintPath="$(BotControllerApiPath)" Private="false" />
+   </ItemGroup>
+ 
+ </Project>
+diff --git a/NadeSystemPlugin.Commands.cs b/NadeSystemPlugin.Commands.cs
+index c960b4e..14fa14d 100644
+--- a/NadeSystemPlugin.Commands.cs
++++ b/NadeSystemPlugin.Commands.cs
+@@ -35,7 +35,11 @@ public partial class NadeSystemPlugin : BasePlugin
+             Server.PrintToConsole("\x0C[NadeSystem]\x01 Usage: bot_nades <off|less|normal|more|max>");
+             return;
+         }
+-        _botNadesMode = val;
++        if (val != _botNadesMode)
++        {
++            _botNadesMode = val;
++            CancelPreparedThrows();
++        }
+         Server.PrintToConsole($"[NadeSystem] bot_nades set to {_botNadesMode}");
+     }
+ }
+diff --git a/NadeSystemPlugin.Decision.cs b/NadeSystemPlugin.Decision.cs
+index ecd95e4..4adfc11 100644
+--- a/NadeSystemPlugin.Decision.cs
++++ b/NadeSystemPlugin.Decision.cs
+@@ -46,7 +46,7 @@ public partial class NadeSystemPlugin : BasePlugin
+     // * Evaluates combat, information, probability, and mode-specific rules
+     private bool PassesSituationalCheck(
+         CCSPlayerController bot, CCSPlayerPawn pawn, GrenadeData g, string gtype,
+-        List<CCSPlayerController> allControllers, FlashTargetEvaluation? flashEvaluation)
++        List<CCSPlayerController> allControllers, FlashTargetEvaluation? flashEvaluation, bool recheck = false)
+     {
+         //  He / Molotov decision
+         if (gtype is "he" or "molotov")
+@@ -68,7 +68,7 @@ public partial class NadeSystemPlugin : BasePlugin
+             if (nearbyEnemies.Count == 0) return false;
+ 
+             // Information gate (less / normal / more mode).
+-            if (_botNadesMode == "normal" || _botNadesMode == "more" || _botNadesMode == "less")
++            if (!recheck && _botNadesMode is "normal" or "more" or "less")
+             {
+                 bool anyInfo = nearbyEnemies.Any(e => HasInformationOn(e, bot));
+                 if (!anyInfo)
+@@ -107,7 +107,7 @@ public partial class NadeSystemPlugin : BasePlugin
+         // Flash decision
+         if (gtype == "flash")
+         {
+-            if (!PassesTeamAndScheduleCheck(bot, g)) return false;
++            if (!recheck && !PassesTeamAndScheduleCheck(bot, g)) return false;
+ 
+             // Collect enemies that can actually be blinded by this flash.
+             var blindableEnemies = flashEvaluation?.BlindableEnemies
+@@ -115,7 +115,7 @@ public partial class NadeSystemPlugin : BasePlugin
+             if (blindableEnemies.Count == 0) return false;
+ 
+             // Information gate (less / normal / more mode): if no blindable enemy has info on this bot,
+-            if (_botNadesMode == "normal" || _botNadesMode == "more" || _botNadesMode == "less")
++            if (!recheck && _botNadesMode is "normal" or "more" or "less")
+             {
+                 bool anyInfo = blindableEnemies.Any(e => HasInformationOn(e, bot));
+                 if (!anyInfo)
+@@ -134,7 +134,9 @@ public partial class NadeSystemPlugin : BasePlugin
+         // Smoke decision
+         if (gtype == "smoke")
+         {
+-            if (!PassesTeamAndScheduleCheck(bot, g)) return false;
++            if (!recheck && !PassesTeamAndScheduleCheck(bot, g)) return false;
++            if (!recheck && IsEarlyLimitedSmoke(gtype, Server.CurrentTime) && _earlySmokeCountByTeam.GetValueOrDefault(bot.TeamNum) >= 1)
++                return false;
+             float lx = g.LandingPosition.X, ly = g.LandingPosition.Y, lz = g.LandingPosition.Z;
+ 
+             //  Smoke Overlap Check < 250u
+@@ -146,13 +148,6 @@ public partial class NadeSystemPlugin : BasePlugin
+                        && Dist3D(lx, ly, lz, d.LandingPosition.X, d.LandingPosition.Y, d.LandingPosition.Z) < 250f);
+             if (tooClose) return false;
+ 
+-            // Normal/Less mode: Don't throw all your smoke right after freezeend
+-            if ((_botNadesMode == "normal" || _botNadesMode == "less") && _freezeEndTime > 0f && Server.CurrentTime - _freezeEndTime < 5f)
+-            {
+-                _earlySmokeCountByTeam.TryGetValue(bot.TeamNum, out int cnt);
+-                if (cnt >= 1) return false;
+-            }
+-
+             // Smoke Effective Range
+             bool anyEnemyClose = allControllers
+                 .Any(p =>
+@@ -181,7 +176,8 @@ public partial class NadeSystemPlugin : BasePlugin
+                 if (!enemyNearLanding) return false;
+             }
+ 
+-            // Probability
++            // Don't reroll a throw that already passed the initial probability check.
++            if (recheck) return true;
+             var allAlive = allControllers
+                 .Where(p => p.IsValid && p.PawnIsAlive
+                     && ((int)p.TeamNum == 2 || (int)p.TeamNum == 3))
+diff --git a/NadeSystemPlugin.Equip.cs b/NadeSystemPlugin.Equip.cs
+new file mode 100644
+index 0000000..5c64d6b
+--- /dev/null
++++ b/NadeSystemPlugin.Equip.cs
+@@ -0,0 +1,286 @@
++using BotControllerApi;
++using CounterStrikeSharp.API;
++using CounterStrikeSharp.API.Core;
++using CounterStrikeSharp.API.Core.Capabilities;
++using CounterStrikeSharp.API.Modules.Utils;
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Linq;
++using System.Security.Cryptography;
++
++namespace NadeSystem;
++
++public partial class NadeSystemPlugin
++{
++    private static readonly PluginCapability<IBotControllerApi> ControllerCapability = new("botcontroller:api");
++    private readonly Dictionary<uint, PreparedThrow> _preparedThrows = new();
++    private readonly Dictionary<uint, float> _equipRetries = new();
++    private bool _reportedMissingController;
++    private float _grenadeDrawSeconds = DrawDelay(null);
++
++    private sealed class PreparedThrow
++    {
++        public required CCSPlayerController Bot;
++        public required int Slot;
++        public required uint PawnHandle;
++        public required int Team;
++        public required IBotControllerApi Controller;
++        public required CHandle<CCSWeaponBase> Grenade;
++        public required bool Temporary;
++        public required int PreviousWeapon;
++        public required long Suppression;
++        public required float Start;
++        public required Action Release;
++        public string? LineupId;
++        public uint ObjectivePawnHandle;
++        public Action? FollowUp;
++        public long Movement;
++        public float HeldSince = -1f;
++        public bool Releasing;
++    }
++
++    private static float DrawDelay(string? difficulty) => difficulty switch
++    {
++        "Low" => 1.20f,
++        "High" => 0.60f,
++        _ => 0.90f,
++    };
++
++    private static string? DetectDifficulty(string overrides)
++    {
++        try
++        {
++            string active = Path.Combine(overrides, "botprofile.vpk");
++            if (!File.Exists(active)) return null;
++            using var activeStream = File.OpenRead(active);
++            byte[] activeHash = SHA256.HashData(activeStream);
++            foreach (string name in new[] { "Low", "Medium", "High" })
++            {
++                string path = Path.Combine(overrides, name, "botprofile.vpk");
++                if (!File.Exists(path)) continue;
++                using var preset = File.OpenRead(path);
++                if (preset.Length == activeStream.Length && activeHash.AsSpan().SequenceEqual(SHA256.HashData(preset)))
++                    return name;
++            }
++        }
++        catch (IOException) { }
++        catch (UnauthorizedAccessException) { }
++        return null;
++    }
++
++    private void UpdateDrawDelay() => _grenadeDrawSeconds = DrawDelay(
++        DetectDifficulty(Path.Combine(Server.GameDirectory, "overrides")) ??
++        DetectDifficulty(Path.Combine(Server.GameDirectory, "csgo", "overrides")));
++
++    private static (string? Name, int Def) GrenadeWeapon(string type, int team) => type switch
++    {
++        "flash" => ("weapon_flashbang", 43),
++        "he" => ("weapon_hegrenade", 44),
++        "smoke" => ("weapon_smokegrenade", 45),
++        "molotov" or "incgrenade" => team == (int)CsTeam.CounterTerrorist
++            ? ("weapon_incgrenade", 48) : ("weapon_molotov", 46),
++        "decoy" => ("weapon_decoy", 47),
++        _ => (null, -1),
++    };
++
++    private static bool CanEquipForThrow(CCSPlayerController bot)
++    {
++        if (!bot.IsValid || !bot.IsBot || !bot.PawnIsAlive || bot.HasBeenControlledByPlayerThisRound)
++            return false;
++        // Selecting a grenade on this pawn would interrupt the defuse or plant.
++        var pawn = bot.PlayerPawn.Value;
++        return pawn is { IsValid: true, IsDefusing: false } && pawn.WeaponServices != null &&
++            pawn.WeaponServices.ActiveWeapon.Value?.DesignerName != "weapon_c4";
++    }
++
++    private bool TryPrepareThrow(CCSPlayerController bot, string type, Action release, bool holdPosition = false,
++        string? lineupId = null, bool retaliation = false, bool ignoreReplayCooldown = false, uint objectivePawnHandle = 0)
++    {
++        if (_roundOver || _botNadesMode == "off" || !CanEquipForThrow(bot)) return false;
++        uint index = (uint)bot.Index;
++        if (IsPreparingThrow(index) || IsEquipCoolingDown(index, includeReplay: !ignoreReplayCooldown) ||
++            (lineupId != null && IsLineupReserved(lineupId))) return false;
++        var (name, definition) = GrenadeWeapon(type, bot.TeamNum);
++        if (name == null) return false;
++
++        // Retaliation applies the retry delay after trying all eligible weapon types.
++        if (!retaliation) _equipRetries[index] = Server.CurrentTime + 1f;
++        var controller = GetBotController();
++        if (controller == null || controller.ApiVersion < 1)
++        {
++            if (!_reportedMissingController)
++            {
++                Server.PrintToConsole("[NadeSystem] BotController API unavailable, skipping scripted grenade throws.");
++                _reportedMissingController = true;
++            }
++            return false;
++        }
++
++        var pawn = bot.PlayerPawn.Value!;
++        var weapons = pawn.WeaponServices!;
++        int previousWeapon = controller.BotActiveWeaponDef(bot.Slot);
++        long suppression = controller.StartUsercmdSuppression(bot.Slot, (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2));
++        if (suppression <= 0) return false;
++
++        PreparedThrow? state = null;
++        bool prepared = false;
++        try
++        {
++            var grenade = weapons.MyWeapons.Select(h => h.Value)
++                .FirstOrDefault(w => w is { IsValid: true } && w.DesignerName == name)?.As<CCSWeaponBase>();
++            bool temporary = grenade == null;
++            if (temporary)
++            {
++                grenade = bot.GiveNamedItem<CCSWeaponBase>(name);
++            }
++            if (grenade == null || !grenade.IsValid) return false;
++
++            state = new PreparedThrow
++            {
++                Bot = bot, Slot = bot.Slot, Team = bot.TeamNum, PawnHandle = pawn.EntityHandle.Raw, Controller = controller,
++                Grenade = new CHandle<CCSWeaponBase>(grenade.EntityHandle.Raw), Temporary = temporary,
++                PreviousWeapon = previousWeapon, Suppression = suppression, Start = Server.CurrentTime,
++                Release = release, LineupId = lineupId, ObjectivePawnHandle = objectivePawnHandle,
++            };
++            if (weapons.ActiveWeapon.Raw != state.Grenade.Raw && !controller.SwitchBotWeapon(bot.Slot, definition))
++                return false;
++            if (holdPosition)
++            {
++                state.Movement = controller.StartUsercmdMovement(bot.Slot, 0f, 0f);
++                if (state.Movement <= 0) return false;
++            }
++            _preparedThrows.Add(index, state);
++            prepared = true;
++            return true;
++        }
++        finally
++        {
++            if (!prepared)
++            {
++                if (state != null) CleanupPreparedThrow(state);
++                else controller.CancelUsercmdSuppression(bot.Slot, suppression);
++            }
++        }
++    }
++
++    private static IBotControllerApi? GetBotController()
++    {
++        // CSS throws when the capability key has not been registered yet.
++        try { return ControllerCapability.Get(); }
++        catch (KeyNotFoundException) { return null; }
++    }
++
++    private bool IsPreparingThrow(uint index) => _preparedThrows.ContainsKey(index);
++
++    private bool IsLineupReserved(string id) => _preparedThrows.Values.Any(state => state.LineupId == id);
++
++    private bool IsEquipCoolingDown(uint index, bool includeReplay = true) =>
++        (_equipRetries.TryGetValue(index, out float retry) && Server.CurrentTime < retry) ||
++        (includeReplay && _replayUntil.TryGetValue(index, out float until) && Server.CurrentTime < until);
++
++    private void RecordThrowReleased(uint index, float delay = 0f)
++    {
++        // Successful throws retain normal pacing, but do not count as failed equips.
++        _equipRetries.Remove(index, out float retryUntil);
++        float until = Math.Max(retryUntil, Server.CurrentTime + delay);
++        if (until > _replayUntil.GetValueOrDefault(index))
++            _replayUntil[index] = until;
++    }
++
++    private static bool IsStillInThrowZone(CCSPlayerController bot, GrenadeData g)
++    {
++        var pos = bot.PlayerPawn.Value?.AbsOrigin;
++        if (pos == null) return false;
++        float dx = pos.X - g.ZoneX, dy = pos.Y - g.ZoneY;
++        float radius = g.GrenadeType == "decoy" ? 200f : g.ZoneRadius;
++        return dx * dx + dy * dy <= radius * radius && MathF.Abs(pos.Z + 64f - g.ProjectilePosition.Z) <= 85f;
++    }
++
++    private void TickPreparedThrows()
++    {
++        if (_preparedThrows.Count == 0) return;
++        foreach (var (index, state) in _preparedThrows.ToArray())
++        {
++            if (state.Releasing) continue;
++            if (!CanContinueThrow(state))
++            {
++                FinishPreparedThrow(index, state);
++                continue;
++            }
++            var pawn = state.Bot.PlayerPawn.Value!;
++            float now = Server.CurrentTime;
++            if (pawn.WeaponServices!.ActiveWeapon.Raw != state.Grenade.Raw)
++            {
++                if (state.HeldSince >= 0f || now - state.Start >= 0.25f)
++                    FinishPreparedThrow(index, state);
++                continue;
++            }
++            if (state.HeldSince < 0f) state.HeldSince = now;
++            if (now - state.HeldSince < _grenadeDrawSeconds) continue;
++
++            state.Releasing = true;
++            Server.NextFrame(() =>
++            {
++                if (!_preparedThrows.TryGetValue(index, out var current) || !ReferenceEquals(state, current)) return;
++                try
++                {
++                    if (CanContinueThrow(state) && state.Bot.PlayerPawn.Value?.WeaponServices?.ActiveWeapon.Raw == state.Grenade.Raw)
++                        state.Release();
++                }
++                finally { FinishPreparedThrow(index, state); }
++                state.FollowUp?.Invoke();
++            });
++        }
++    }
++
++    private bool CanContinueThrow(PreparedThrow state)
++    {
++        if (_roundOver || _botNadesMode == "off" || !CanEquipForThrow(state.Bot) || state.Bot.TeamNum != state.Team ||
++            state.Bot.PlayerPawn.Raw != state.PawnHandle || !ReferenceEquals(GetBotController(), state.Controller) ||
++            state.Controller.IsReplaying(state.Slot)) return false;
++        var grenade = state.Grenade.Value?.As<CBaseCSGrenade>();
++        return grenade is { IsValid: true, PinPulled: false } && grenade.ThrowTime <= 0f;
++    }
++
++    private void FinishPreparedThrow(uint index, PreparedThrow state)
++    {
++        if (!_preparedThrows.TryGetValue(index, out var current) || !ReferenceEquals(state, current)) return;
++        _preparedThrows.Remove(index);
++        CleanupPreparedThrow(state);
++    }
++
++    private static void CleanupPreparedThrow(PreparedThrow state)
++    {
++        var bot = state.Bot;
++        try
++        {
++            if (CanEquipForThrow(bot) && bot.PlayerPawn.Raw == state.PawnHandle && state.PreviousWeapon > 0 &&
++                bot.PlayerPawn.Value?.WeaponServices?.ActiveWeapon.Raw == state.Grenade.Raw &&
++                ReferenceEquals(GetBotController(), state.Controller) && !state.Controller.IsReplaying(state.Slot))
++                state.Controller.SwitchBotWeapon(state.Slot, state.PreviousWeapon);
++        }
++        finally
++        {
++            try
++            {
++                // Only a presentation item created by this attempt is removed. Carried nades are unchanged.
++                if (state.Temporary && state.Grenade.Value is { IsValid: true } grenade) grenade.Remove();
++            }
++            finally
++            {
++                try { state.Controller.CancelUsercmdSuppression(state.Slot, state.Suppression); }
++                finally
++                {
++                    if (state.Movement > 0) state.Controller.CancelUsercmdMovement(state.Slot, state.Movement);
++                }
++            }
++        }
++    }
++
++    private void CancelPreparedThrows()
++    {
++        foreach (var (index, state) in _preparedThrows.ToArray()) FinishPreparedThrow(index, state);
++        _equipRetries.Clear();
++    }
++}
+diff --git a/NadeSystemPlugin.Lifecycle.cs b/NadeSystemPlugin.Lifecycle.cs
+index f7655f8..414210c 100644
+--- a/NadeSystemPlugin.Lifecycle.cs
++++ b/NadeSystemPlugin.Lifecycle.cs
+@@ -29,6 +29,7 @@ public partial class NadeSystemPlugin : BasePlugin
+     {
+         Directory.CreateDirectory(DataDir);
+         LoadDb();
++        UpdateDrawDelay();
+ 
+         RegisterEventHandler<EventRoundStart>(OnRoundStart);
+         RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
+@@ -36,18 +37,23 @@ public partial class NadeSystemPlugin : BasePlugin
+         RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
+         RegisterListener<Listeners.OnTick>(OnTick);
+         RegisterEventHandler<EventBombBegindefuse>(OnBombBeginDefuse);
++        RegisterEventHandler<EventBombAbortdefuse>(OnBombAbortDefuse);
+         RegisterEventHandler<EventBombBeginplant>(OnBombBeginPlant);
++        RegisterEventHandler<EventBombAbortplant>(OnBombAbortPlant);
+         RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
+         RegisterEventHandler<EventPlayerBlind>(OnPlayerBlind);
+         RegisterEventHandler<EventWeaponFire>(OnWeaponFire);
+         RegisterEventHandler<EventPlayerSound>(OnPlayerSound);
++        RegisterListener<Listeners.OnMapEnd>(CancelPreparedThrows);
+         RegisterListener<Listeners.OnMapStart>(_ =>
+         {
++            CancelPreparedThrows();
++            UpdateDrawDelay();
+             _db.Clear();
+             LoadDb();
+             _cooldowns.Clear();
+             _roundCountByTeam.Clear();
+-            _replayBots.Clear();
++            _replayUntil.Clear();
+             _roundNadeMoneyPerBot.Clear();
+         });
+         
+@@ -57,6 +63,8 @@ public partial class NadeSystemPlugin : BasePlugin
+     }
+ 
+ 
++    public override void Unload(bool hotReload) => CancelPreparedThrows();
++
+     // * Resets all per-round plugin state when a round starts
+     private HookResult OnRoundStart(EventRoundStart @event, GameEventInfo info)
+     {
+@@ -65,7 +73,8 @@ public partial class NadeSystemPlugin : BasePlugin
+         _roundCountByTeam.Clear();
+         _roundCountByBot.Clear();
+         _cooldowns.Clear();
+-        _replayBots.Clear();
++        CancelPreparedThrows();
++        _replayUntil.Clear();
+         _smokeCooldownBots.Clear();
+         _roundSpendPerBot.Clear();
+         _roundNadeMoneyPerBot.Clear();
+@@ -73,6 +82,7 @@ public partial class NadeSystemPlugin : BasePlugin
+         _defuseFlashUsed  = false;
+         _plantSmokeUsed   = false;
+         _botMolotovDmgStart.Clear();
++        _botLastFireDamage.Clear();
+         _earlySmokeCountByTeam.Clear();
+         _botInFlashZone.Clear();
+         _botFlashRatioWindow.Clear();
+@@ -139,7 +149,12 @@ public partial class NadeSystemPlugin : BasePlugin
+     {
+         var player = @event.Userid;
+         if (player != null && player.IsValid)
+-            _playerSounds.Remove((uint)player.Index);
++        {
++            uint index = (uint)player.Index;
++            _playerSounds.Remove(index);
++            _botMolotovDmgStart.Remove(index);
++            _botLastFireDamage.Remove(index);
++        }
+         return HookResult.Continue;
+     }
+ 
+@@ -223,6 +238,7 @@ public partial class NadeSystemPlugin : BasePlugin
+     private void OnTick()
+     {
+         _tick++;
++        TickPreparedThrows();
+         if (_botNadesMode == "off")
+         {
+             if (_tick % 256 == 0) PruneCooldowns();
+diff --git a/NadeSystemPlugin.Replay.cs b/NadeSystemPlugin.Replay.cs
+index a855edd..db9b271 100644
+--- a/NadeSystemPlugin.Replay.cs
++++ b/NadeSystemPlugin.Replay.cs
+@@ -24,15 +24,23 @@ public partial class NadeSystemPlugin : BasePlugin
+     //  Grenade Replay
+     // ═══════════════════════════════════════════════════════════
+ 
++    private bool IsEarlyLimitedSmoke(string type, float triggerTime) =>
++        (_botNadesMode is "normal" or "less") && type == "smoke" && _freezeEndTime > 0f &&
++        triggerTime - _freezeEndTime < 5f;
++
+     // * Validates limits and commits a configured grenade replay
+-    private void TryReplay(CCSPlayerController bot, GrenadeData g, List<CCSPlayerController> allControllers)
++    private void TryReplay(CCSPlayerController bot, GrenadeData g, List<CCSPlayerController> allControllers,
++        float? triggeredAt = null)
+     {
+-        if (_botNadesMode == "off") return;
++        if (_botNadesMode == "off" || IsOnCooldown(g.Id)) return;
+         // In case the bot has been taken over
+         bool isTakenOver = bot.HasBeenControlledByPlayerThisRound;
+         if (isTakenOver) return;
+ 
+         var gtype = g.GrenadeType; // lowercase since LoadDb
++        float triggerTime = triggeredAt ?? Server.CurrentTime;
++        bool earlySmoke = IsEarlyLimitedSmoke(gtype, triggerTime);
++        if (earlySmoke && _earlySmokeCountByTeam.GetValueOrDefault(bot.TeamNum) >= 1) return;
+ 
+         // ── Round limit checks ─────────────────────────────────
+         // Less mode: per-bot limits (1 smoke, 1 molotov, 1 HE,
+@@ -102,7 +110,20 @@ public partial class NadeSystemPlugin : BasePlugin
+         // Expensure Limit
+         bool deductMoney = alreadySpent < spendCap;
+ 
+-        // ── All checks passed — commit ─────────────────────────────────
++        if (!triggeredAt.HasValue)
++        {
++            TryPrepareThrow(bot, gtype, () =>
++            {
++                if (!IsStillInThrowZone(bot, g) || bot.PlayerPawn.Value is not { } pawn) return;
++                var players = Utilities.FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller").ToList();
++                if (PassesLineupReleaseChecks(bot, pawn, g, players))
++                    TryReplay(bot, g, players, triggeredAt: triggerTime);
++            }, holdPosition: true, lineupId: g.Id);
++            return;
++        }
++
++        // Commit only after the projectile has been created.
++        if (!SpawnProjectile(bot, g)) return;
+         if (deductMoney)
+         {
+             money.Account -= cost;
+@@ -111,27 +132,19 @@ public partial class NadeSystemPlugin : BasePlugin
+         }
+         SpendLockedNadeMoney(botIdx, cost);
+ 
+-        _replayBots.Add((uint)bot.Index);
+         RegisterCooldown(g.Id, gtype);
+         IncrementCount(gtype, bot.TeamNum);
+         // Less mode: per-bot round count
+         if (_botNadesMode == "less")
+             IncrementBotCount(gtype, (uint)bot.Index);
+-        // Normal/Less Mode early smoke limit
+-        if ((_botNadesMode == "normal" || _botNadesMode == "less") && gtype == "smoke"
+-            && _freezeEndTime > 0f && Server.CurrentTime - _freezeEndTime < 5f)
+-        {
+-            _earlySmokeCountByTeam.TryGetValue(bot.TeamNum, out int cnt);
+-            _earlySmokeCountByTeam[bot.TeamNum] = cnt + 1;
+-        }
+-        SpawnProjectile(bot, g);
+-
+-        // Allow bot to throw another grenade after this window
+-        AddTimer(1f, () => _replayBots.Remove((uint)bot.Index));
++        // Classify the smoke by when the bot decided to throw, even if the draw crossed the cutoff.
++        if (earlySmoke)
++            _earlySmokeCountByTeam[bot.TeamNum] = _earlySmokeCountByTeam.GetValueOrDefault(bot.TeamNum) + 1;
++        RecordThrowReleased(botIdx, delay: 1f);
+     }
+ 
+     // * Creates a grenade projectile with the recorded position and velocity
+-    private void SpawnProjectile(CCSPlayerController bot, GrenadeData g)
++    private bool SpawnProjectile(CCSPlayerController bot, GrenadeData g)
+     {
+         // ── Item definition indices (weapon_def_index) ────────────
+         // The native Create() functions require the item def index.
+@@ -144,6 +157,8 @@ public partial class NadeSystemPlugin : BasePlugin
+         };
+ 
+         var gtype    = g.GrenadeType.ToLowerInvariant();
++        var id = g.Id ?? "";
++        var shortId = id[..Math.Min(id.Length, 8)];
+         var origin   = new Vector(g.ProjectilePosition.X,
+                                   g.ProjectilePosition.Y,
+                                   g.ProjectilePosition.Z);
+@@ -160,7 +175,6 @@ public partial class NadeSystemPlugin : BasePlugin
+         var teamNum  = bot.TeamNum;
+         var itemDef  = (int)GetItemIndex(gtype);
+ 
+-        Server.NextFrame(() =>
+         {
+             try
+             {
+@@ -168,7 +182,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                 if (botPawn == null || !botPawn.IsValid)
+                 {
+                     Server.PrintToConsole("[NadeSystem] bot pawn invalid, skipping replay");
+-                    return;
++                    return false;
+                 }
+ 
+                 // ── FLASH — CreateEntityByName is sufficient ───────────
+@@ -180,7 +194,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (flash == null)
+                     {
+                         Server.PrintToConsole("[NadeSystem] flash CreateEntityByName null");
+-                        return;
++                        return false;
+                     }
+                     flash.TeamNum             = teamNum;
+                     flash.Thrower.Raw         = botPawn.EntityHandle.Raw;
+@@ -207,11 +221,11 @@ public partial class NadeSystemPlugin : BasePlugin
+                         _botFlashImmunityUntil[(uint)teammate.Index] = immuneUntil;
+                     }
+                     Server.PrintToConsole(
+-                        $"[NadeSystem] Replayed [flash] id={g.Id[..8]}... " +
++                        $"[NadeSystem] Replayed [flash] id={shortId} " +
+                         $"bot=[{bot.PlayerName}] " +
+                         $"origin=({origin.X:F0},{origin.Y:F0},{origin.Z:F0}) " +
+                         $"vel=({velocity.X:F1},{velocity.Y:F1},{velocity.Z:F1})");
+-                    return;
++                    return true;
+                 }
+ 
+                 // ── DECOY — CreateEntityByName ─────────────────────────────
+@@ -221,7 +235,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (decoy == null)
+                     {
+                         Server.PrintToConsole("[NadeSystem] decoy CreateEntityByName null");
+-                        return;
++                        return false;
+                     }
+                     decoy.TeamNum             = teamNum;
+                     decoy.Thrower.Raw         = botPawn.EntityHandle.Raw;
+@@ -241,10 +255,10 @@ public partial class NadeSystemPlugin : BasePlugin
+                     StartDecoyFlashLoop(bot, g, decoy, teamNum, angles);
+                     AnnounceGrenadeThrow(bot, gtype);
+                     Server.PrintToConsole(
+-                        $"[NadeSystem] Replayed [decoy] id={g.Id[..8]}... " +
++                        $"[NadeSystem] Replayed [decoy] id={shortId} " +
+                         $"bot=[{bot.PlayerName}] " +
+                         $"origin=({origin.X:F0},{origin.Y:F0},{origin.Z:F0})");
+-                    return;
++                    return true;
+                 }
+ 
+                 // ── SMOKE — native CSmokeGrenadeProjectile::Create() ───
+@@ -261,7 +275,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (smoke == null || !smoke.IsValid)
+                     {
+                         Server.PrintToConsole("[NadeSystem] smoke native Create returned null");
+-                        return;
++                        return false;
+                     }
+                     smoke.TeamNum             = teamNum;
+                     smoke.Thrower.Raw         = botPawn.EntityHandle.Raw;
+@@ -269,11 +283,11 @@ public partial class NadeSystemPlugin : BasePlugin
+                     smoke.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
+                     AnnounceGrenadeThrow(bot, gtype);
+                     Server.PrintToConsole(
+-                        $"[NadeSystem] Replayed [smoke] id={g.Id[..8]}... " +
++                        $"[NadeSystem] Replayed [smoke] id={shortId} " +
+                         $"bot=[{bot.PlayerName}] " +
+                         $"origin=({origin.X:F0},{origin.Y:F0},{origin.Z:F0}) " +
+                         $"vel=({velocity.X:F1},{velocity.Y:F1},{velocity.Z:F1})");
+-                    return;
++                    return true;
+                 }
+ 
+                 // ── HE — native CHEGrenadeProjectile::Create() ────────
+@@ -289,7 +303,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (he == null || !he.IsValid)
+                     {
+                         Server.PrintToConsole("[NadeSystem] HE native Create returned null");
+-                        return;
++                        return false;
+                     }
+                     he.TeamNum             = teamNum;
+                     he.Thrower.Raw         = botPawn.EntityHandle.Raw;
+@@ -297,11 +311,11 @@ public partial class NadeSystemPlugin : BasePlugin
+                     he.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
+                     AnnounceGrenadeThrow(bot, gtype);
+                     Server.PrintToConsole(
+-                        $"[NadeSystem] Replayed [he] id={g.Id[..8]}... " +
++                        $"[NadeSystem] Replayed [he] id={shortId} " +
+                         $"bot=[{bot.PlayerName}] " +
+                         $"origin=({origin.X:F0},{origin.Y:F0},{origin.Z:F0}) " +
+                         $"vel=({velocity.X:F1},{velocity.Y:F1},{velocity.Z:F1})");
+-                    return;
++                    return true;
+                 }
+ 
+                 // ── MOLOTOV — native CMolotovProjectile::Create() ─────
+@@ -319,7 +333,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (molotov == null || !molotov.IsValid)
+                     {
+                         Server.PrintToConsole("[NadeSystem] molotov native Create returned null");
+-                        return;
++                        return false;
+                     }
+                     molotov.TeamNum             = teamNum;
+                     molotov.Thrower.Raw         = botPawn.EntityHandle.Raw;
+@@ -327,11 +341,11 @@ public partial class NadeSystemPlugin : BasePlugin
+                     molotov.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
+                     AnnounceGrenadeThrow(bot, gtype);
+                     Server.PrintToConsole(
+-                        $"[NadeSystem] Replayed [molotov] id={g.Id[..8]}... " +
++                        $"[NadeSystem] Replayed [molotov] id={shortId} " +
+                         $"bot=[{bot.PlayerName}] " +
+                         $"origin=({origin.X:F0},{origin.Y:F0},{origin.Z:F0}) " +
+                         $"vel=({velocity.X:F1},{velocity.Y:F1},{velocity.Z:F1})");
+-                    return;
++                    return true;
+                 }
+ 
+                 Server.PrintToConsole(
+@@ -341,7 +355,8 @@ public partial class NadeSystemPlugin : BasePlugin
+             {
+                 Server.PrintToConsole($"[NadeSystem] SpawnProjectile error: {ex.Message}");
+             }
+-        });
++        }
++        return false;
+     }
+ 
+     // Prevent a flashbang from detonating
+diff --git a/NadeSystemPlugin.SpecialGrenades.cs b/NadeSystemPlugin.SpecialGrenades.cs
+index 8cf8391..ff5cfef 100644
+--- a/NadeSystemPlugin.SpecialGrenades.cs
++++ b/NadeSystemPlugin.SpecialGrenades.cs
+@@ -24,30 +24,38 @@ public partial class NadeSystemPlugin : BasePlugin
+     //  Special Nades
+     // ═══════════════════════════════════════════════════════════
+     // Defuse smoke/flash
+-    // * Spawns and charges an immediate situational grenade
+-    private void TrySpawnInstantGrenade(CCSPlayerController bot, Vector spawnPos, string gtype, Vector? velocity = null)
++    private bool CanAffordSituationalGrenade(CCSPlayerController bot, string gtype, out int cost)
+     {
+-        if (_botNadesMode == "off") return;
+-        // In case the bot has been taken over
+-        bool isTakenOver = bot.HasBeenControlledByPlayerThisRound;
+-        if (isTakenOver) return;
+-        bool hasLiveEnemy = Utilities
+-            .FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller")
+-            .Any(p => p.IsValid && p.PawnIsAlive
+-                && ((int)p.TeamNum == 2 || (int)p.TeamNum == 3)
+-                && (int)p.TeamNum != bot.TeamNum);
+-        if (!hasLiveEnemy) return;
+-
+-        var money = bot.InGameMoneyServices;
+-        if (money == null) return;
++        var prices = bot.TeamNum == (int)CsTeam.CounterTerrorist ? CostCT : CostT;
++        if (!prices.TryGetValue(gtype, out cost) || bot.InGameMoneyServices is not { } money ||
++            money.Account < cost || !HasLockedNadeMoney((uint)bot.Index, cost)) return false;
++        var players = Utilities.FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller");
++        return players.Any(p => p.IsValid && p.PawnIsAlive && p.TeamNum is 2 or 3 && p.TeamNum != bot.TeamNum);
++    }
+ 
+-        bool isCT     = bot.TeamNum == (int)CsTeam.CounterTerrorist;
+-        var costTable = isCT ? CostCT : CostT;
+-        if (!costTable.TryGetValue(gtype, out int cost)) return;
+-        if (money.Account < cost) return;
++    private bool TrySituationalGrenade(CCSPlayerController bot, string gtype, Func<bool>? stillNeeded = null,
++        string? reservation = null, Action? onRelease = null, CCSPlayerController? objective = null, bool escapeSmoke = false)
++    {
++        var payer = objective ?? bot;
++        if (_botNadesMode == "off" || !CanAffordSituationalGrenade(payer, gtype, out _)) return false;
++        return TryPrepareThrow(bot, gtype, () =>
++        {
++            if (stillNeeded?.Invoke() == false || !CanAffordSituationalGrenade(payer, gtype, out int cost)) return;
++            // Support has a different thrower, but still covers the objective bot's position.
++            var pos = payer.PlayerPawn.Value?.AbsOrigin;
++            if (pos == null) return;
++            if (!SpawnSituationalGrenade(bot, new Vector(pos.X, pos.Y, pos.Z + 5f), gtype)) return;
++            ChargeSituationalGrenade(payer, cost);
++            RecordThrowReleased((uint)bot.Index);
++            onRelease?.Invoke();
++        }, lineupId: reservation, ignoreReplayCooldown: escapeSmoke, objectivePawnHandle: objective?.PlayerPawn.Raw ?? 0);
++    }
+ 
+-        uint botIdx  = (uint)bot.Index;
+-        if (!HasLockedNadeMoney(botIdx, cost)) return;
++    private void ChargeSituationalGrenade(CCSPlayerController bot, int cost)
++    {
++        var money = bot.InGameMoneyServices!;
++        bool isCT = bot.TeamNum == (int)CsTeam.CounterTerrorist;
++        uint botIdx = (uint)bot.Index;
+         bool isPoor   = _poorBots.Contains((uint)bot.Index);
+         int  spendCap = GetRoundSpendCap(isCT, isPoor);
+         if (!_roundSpendPerBot.TryGetValue(botIdx, out int alreadySpent))
+@@ -61,14 +69,17 @@ public partial class NadeSystemPlugin : BasePlugin
+             _roundSpendPerBot[botIdx] = alreadySpent + cost;
+         }
+         SpendLockedNadeMoney(botIdx, cost);
++    }
+ 
+-        var vel = velocity ?? new Vector(0f, 0f, 0f);
+-        Server.NextFrame(() =>
++    private bool SpawnSituationalGrenade(CCSPlayerController bot, Vector spawnPos, string gtype)
++    {
++        uint botIdx = (uint)bot.Index;
++        var vel = new Vector(0f, 0f, gtype == "flash" ? -800f : 0f);
+         {
+             try
+             {
+                 var botPawn = bot.PlayerPawn?.Value;
+-                if (botPawn == null || !botPawn.IsValid) return;
++                if (botPawn == null || !botPawn.IsValid) return false;
+ 
+                 int teamNum = bot.TeamNum;
+ 
+@@ -78,18 +89,19 @@ public partial class NadeSystemPlugin : BasePlugin
+                         spawnPos.Handle, spawnPos.Handle,
+                         vel.Handle, vel.Handle,
+                         botPawn.Handle, 45, teamNum);
+-                    if (smoke == null || !smoke.IsValid) return;
++                    if (smoke == null || !smoke.IsValid) return false;
+                     smoke.TeamNum             = (byte)teamNum;
+                     smoke.Thrower.Raw         = botPawn.EntityHandle.Raw;
+                     smoke.OriginalThrower.Raw = botPawn.EntityHandle.Raw;
+                     smoke.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
+                     AnnounceGrenadeThrow(bot, gtype);
++                    return true;
+                 }
+-                else if (gtype == "flash")
++                if (gtype == "flash")
+                 {
+                     var flash = Utilities.CreateEntityByName<CFlashbangProjectile>(
+                         "flashbang_projectile");
+-                    if (flash == null) return;
++                    if (flash == null) return false;
+                     flash.TeamNum             = (byte)teamNum;
+                     flash.Thrower.Raw         = botPawn.EntityHandle.Raw;
+                     flash.OriginalThrower.Raw = botPawn.EntityHandle.Raw;
+@@ -105,31 +117,31 @@ public partial class NadeSystemPlugin : BasePlugin
+                     flash.Teleport(spawnPos, ang, vel);
+                     flash.DispatchSpawn();
+                     flash.Teleport(spawnPos, ang, vel);
++                    _botFlashImmunityUntil[botIdx] = Server.CurrentTime + 2f;
+                     AnnounceGrenadeThrow(bot, gtype);
++                    return true;
+                 }
+             }
+             catch (Exception ex)
+             {
+-                Server.PrintToConsole($"[NadeSystem] TrySpawnInstantGrenade error: {ex.Message}");
++                Server.PrintToConsole($"[NadeSystem] SpawnSituationalGrenade error: {ex.Message}");
+             }
+-        });
++        }
++        return false;
+     }
+ 
+     // * Triggers defensive smoke or flash support during a defuse
+     private HookResult OnBombBeginDefuse(EventBombBegindefuse @event, GameEventInfo info)
+     {
+         var bot = @event.Userid;
+-        if (bot == null || !bot.IsValid || !bot.IsBot) return HookResult.Continue;
+-        if (bot.HasBeenControlledByPlayerThisRound) return HookResult.Continue;
++        if (bot == null || !bot.IsValid || !bot.PawnIsAlive) return HookResult.Continue;
++        CancelObjectiveSupport(defusing: true);
++        if (!bot.IsBot || bot.HasBeenControlledByPlayerThisRound) return HookResult.Continue;
+ 
+         var pawn = bot.PlayerPawn?.Value;
+-        if (pawn == null || !pawn.IsValid || !bot.PawnIsAlive)
+-            return HookResult.Continue;
+-
+-        var pos = pawn.AbsOrigin;
+-        if (pos == null) return HookResult.Continue;
+-        var spawnPos = new Vector(pos.X, pos.Y, pos.Z + 5f);
++        if (pawn == null || !pawn.IsValid) return HookResult.Continue;
+ 
++        // A teammate covers the defuser so the objective pawn never switches away.
+         // Defuse smoke
+         if (!_defuseSmokeUsed)
+         {
+@@ -142,8 +154,7 @@ public partial class NadeSystemPlugin : BasePlugin
+ 
+             if (hasDefuser || Random.Shared.NextDouble() < 0.33)
+             {
+-                _defuseSmokeUsed = true;
+-                TrySpawnInstantGrenade(bot, spawnPos, "smoke");
++                TryObjectiveSupport(bot, "smoke", defusing: true, () => _defuseSmokeUsed = true);
+             }
+         }
+ 
+@@ -152,11 +163,11 @@ public partial class NadeSystemPlugin : BasePlugin
+         {
+             if (Random.Shared.NextDouble() < 0.20)
+             {
+-                _defuseFlashUsed = true;
+-                // Don't flash yourself
+-                _botFlashImmunityUntil[(uint)bot.Index] = Server.CurrentTime + 2f;
+-                var flashVel = new Vector(0f, 0f, -800f);
+-                TrySpawnInstantGrenade(bot, spawnPos, "flash", flashVel);
++                TryObjectiveSupport(bot, "flash", defusing: true, () =>
++                {
++                    _defuseFlashUsed = true;
++                    _botFlashImmunityUntil[(uint)bot.Index] = Server.CurrentTime + 2f;
++                });
+             }
+         }
+ 
+@@ -167,26 +178,75 @@ public partial class NadeSystemPlugin : BasePlugin
+     // * Triggers smoke support when a bot starts planting
+     private HookResult OnBombBeginPlant(EventBombBeginplant @event, GameEventInfo info)
+     {
+-        if (_plantSmokeUsed) return HookResult.Continue;
+-
+         var bot = @event.Userid;
+-        if (bot == null || !bot.IsValid || !bot.IsBot) return HookResult.Continue;
+-        if (bot.HasBeenControlledByPlayerThisRound) return HookResult.Continue;
+-
+-        if (Random.Shared.NextDouble() >= 0.33) return HookResult.Continue;
++        if (bot == null || !bot.IsValid || !bot.PawnIsAlive) return HookResult.Continue;
++        CancelObjectiveSupport(defusing: false);
++        if (_plantSmokeUsed || !bot.IsBot || bot.HasBeenControlledByPlayerThisRound) return HookResult.Continue;
+ 
+         var pawn = bot.PlayerPawn?.Value;
+-        if (pawn == null || !pawn.IsValid || !bot.PawnIsAlive)
+-            return HookResult.Continue;
++        if (pawn == null || !pawn.IsValid || Random.Shared.NextDouble() >= 0.33) return HookResult.Continue;
++
++        TryObjectiveSupport(bot, "smoke", defusing: false, () => _plantSmokeUsed = true);
++        return HookResult.Continue;
++    }
+ 
+-        var pos = pawn.AbsOrigin;
+-        if (pos == null) return HookResult.Continue;
++    private HookResult OnBombAbortDefuse(EventBombAbortdefuse @event, GameEventInfo info)
++    {
++        if (@event.Userid is { IsValid: true } bot) CancelObjectiveSupport(defusing: true, bot.PlayerPawn.Raw);
++        return HookResult.Continue;
++    }
+ 
+-        _plantSmokeUsed = true;
+-        TrySpawnInstantGrenade(bot, new Vector(pos.X, pos.Y, pos.Z + 5f), "smoke");
++    private HookResult OnBombAbortPlant(EventBombAbortplant @event, GameEventInfo info)
++    {
++        if (@event.Userid is { IsValid: true } bot) CancelObjectiveSupport(defusing: false, bot.PlayerPawn.Raw);
+         return HookResult.Continue;
+     }
+ 
++    private void CancelObjectiveSupport(bool defusing, uint? objectiveHandle = null)
++    {
++        string prefix = $"objective:{defusing}:";
++        foreach (var (index, pending) in _preparedThrows.ToArray())
++        {
++            if (pending.LineupId?.StartsWith(prefix, StringComparison.Ordinal) != true ||
++                (objectiveHandle.HasValue && pending.ObjectivePawnHandle != objectiveHandle.Value)) continue;
++            FinishPreparedThrow(index, pending);
++            _equipRetries.Remove(index);
++        }
++    }
++
++    private bool TryObjectiveSupport(CCSPlayerController objectiveBot, string gtype, bool defusing, Action onRelease)
++    {
++        const float supportRange = 128f;
++        var objectivePawn = objectiveBot.PlayerPawn.Value!;
++        var pos = objectivePawn.AbsOrigin;
++        if (pos == null) return false;
++        uint objectiveHandle = objectivePawn.EntityHandle.Raw;
++        string reservation = $"objective:{defusing}:{gtype}";
++        if (IsLineupReserved(reservation)) return false;
++        foreach (var teammate in Utilities.FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller"))
++        {
++            if (!CanEquipForThrow(teammate) || teammate.TeamNum != objectiveBot.TeamNum || teammate.Index == objectiveBot.Index)
++                continue;
++            var teamPos = teammate.PlayerPawn.Value?.AbsOrigin;
++            if (teamPos == null || Dist3D(pos.X, pos.Y, pos.Z, teamPos.X, teamPos.Y, teamPos.Z) > supportRange) continue;
++            if (TrySituationalGrenade(teammate, gtype, () =>
++            {
++                if (!objectiveBot.IsValid || !objectiveBot.PawnIsAlive || objectiveBot.PlayerPawn.Raw != objectiveHandle ||
++                    objectiveBot.TeamNum != teammate.TeamNum || objectiveBot.HasBeenControlledByPlayerThisRound) return false;
++                var current = objectiveBot.PlayerPawn.Value;
++                var objectivePos = current?.AbsOrigin;
++                var throwerPos = teammate.PlayerPawn.Value?.AbsOrigin;
++                if (objectivePos == null || throwerPos == null ||
++                    Dist3D(objectivePos.X, objectivePos.Y, objectivePos.Z, throwerPos.X, throwerPos.Y, throwerPos.Z) > supportRange)
++                    return false;
++                if (defusing) return current!.IsDefusing;
++                var active = current!.WeaponServices?.ActiveWeapon.Value;
++                return active is { IsValid: true, DesignerName: "weapon_c4" } && active.As<CC4>().StartedArming;
++            }, reservation: reservation, onRelease: onRelease, objective: objectiveBot)) return true;
++        }
++        return false;
++    }
++
+     // * Dispatches damage-driven grenade reactions
+     private HookResult OnPlayerHurt(EventPlayerHurt @event, GameEventInfo info)
+     {
+@@ -211,33 +271,50 @@ public partial class NadeSystemPlugin : BasePlugin
+         bool isMolotovDmg = weapon.Contains("inferno", StringComparison.OrdinalIgnoreCase)
+                          || weapon.Contains("molotov", StringComparison.OrdinalIgnoreCase)
+                          || weapon.Contains("incgrenade", StringComparison.OrdinalIgnoreCase);
+-        if (!isMolotovDmg)
+-        {
+-            _botMolotovDmgStart.Remove((uint)victim.Index);
+-            return;
+-        }
++        // Unrelated damage doesn't end a burn. A gap between fire ticks does.
++        if (!isMolotovDmg) return;
+ 
+         int teamNum = victim.TeamNum;
+         if (_molotovEscapeSmokeCooldown.TryGetValue(teamNum, out float expiry)
+             && Server.CurrentTime < expiry) return;
+ 
+         uint idx = (uint)victim.Index;
++        string reservation = $"escape:{teamNum}";
+         float now = Server.CurrentTime;
++        bool newBurn = !_botLastFireDamage.TryGetValue(idx, out float lastDamage) || now - lastDamage > 0.5f;
++        _botLastFireDamage[idx] = now;
+ 
+-        if (!_botMolotovDmgStart.TryGetValue(idx, out float start))
++        if (newBurn || !_botMolotovDmgStart.TryGetValue(idx, out float start))
+         {
++            if (_preparedThrows.TryGetValue(idx, out var previous) && previous.LineupId == reservation)
++            {
++                FinishPreparedThrow(idx, previous);
++                _equipRetries.Remove(idx);
++            }
+             _botMolotovDmgStart[idx] = now;
+             return;
+         }
+ 
+         if (now - start < 0.3f) return;
+ 
+-        _botMolotovDmgStart.Remove(idx);
+-        _molotovEscapeSmokeCooldown[teamNum] = now + 20f;
++        if (IsLineupReserved(reservation)) return;
++        // An urgent escape throw can replace any prepared scripted throw on this bot.
++        if (_preparedThrows.TryGetValue(idx, out var pending) && !_roundOver &&
++            CanEquipForThrow(victim) && CanAffordSituationalGrenade(victim, "smoke", out _))
++        {
++            FinishPreparedThrow(idx, pending);
++            _equipRetries.Remove(idx);
++        }
+ 
+-        var pos = pawn.AbsOrigin;
+-        if (pos == null) return;
+-        TrySpawnInstantGrenade(victim, new Vector(pos.X, pos.Y, pos.Z + 5f), "smoke");
++        TrySituationalGrenade(victim, "smoke", () =>
++            _botMolotovDmgStart.TryGetValue(idx, out float currentStart) && currentStart == start &&
++            _botLastFireDamage.TryGetValue(idx, out float lastBurn) && Server.CurrentTime - lastBurn <= 0.5f,
++            reservation: reservation, onRelease: () =>
++            {
++                _botMolotovDmgStart.Remove(idx);
++                _botLastFireDamage.Remove(idx);
++                _molotovEscapeSmokeCooldown[teamNum] = Server.CurrentTime + 20f;
++            }, escapeSmoke: true);
+     }
+     // Revenge grenade
+     // * Selects and throws a retaliatory explosive grenade
+@@ -270,32 +347,13 @@ public partial class NadeSystemPlugin : BasePlugin
+         var atkPos = GetActiveLivePawn(attacker)?.AbsOrigin;
+         if (atkPos == null) return;
+ 
+-        string map = Server.MapName;
+         int teamNum = victim.TeamNum;
+-        // less / normal / more mode: retaliation cooldown per team (7s)
+-        if (_botNadesMode == "normal" || _botNadesMode == "more" || _botNadesMode == "less")
+-        {
+-            if (_retaliationCooldown.TryGetValue(teamNum, out float cdExpiry)
+-                && Server.CurrentTime < cdExpiry) return;
+-        }
+-        // less / normal / more mode: limit total he+molotov spawned per hurt event
+-        int retaliationLimit = int.MaxValue;
+-        if (_botNadesMode == "normal" || _botNadesMode == "more" || _botNadesMode == "less")
+-        {
+-            var vPos = victimPawn.AbsOrigin;
+-            int aliveTeamSize = Utilities
+-                .FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller")
+-                .Count(p =>
+-                {
+-                    if (!p.IsValid || (int)p.TeamNum != victim.TeamNum) return false;
+-                    if (vPos == null) return false;
+-                    var pp = GetActiveLivePawn(p)?.AbsOrigin;
+-                    if (pp == null) return false;
+-                    return Dist3D(vPos.X, vPos.Y, vPos.Z, pp.X, pp.Y, pp.Z) <= 800f;
+-                });
+-            retaliationLimit = aliveTeamSize < 1 ? 1 : aliveTeamSize;
+-        }
+-        int retaliationSpawned = 0;
++        string mode = _botNadesMode;
++        bool teamCooldown = mode is "normal" or "more" or "less";
++        if (teamCooldown && _retaliationCooldown.GetValueOrDefault(teamNum) > Server.CurrentTime) return;
++        uint botIdx = (uint)victim.Index;
++        if (IsPreparingThrow(botIdx) || IsEquipCoolingDown(botIdx)) return;
++        uint victimHandle = victimPawn.EntityHandle.Raw;
+ 
+         // Build candidate list (single pass: filter then sort)
+         // primary  : satisfies both direction and distance check  -> first
+@@ -308,9 +366,7 @@ public partial class NadeSystemPlugin : BasePlugin
+                 if (gt != "he" && gt != "molotov" && gt != "incgrenade") return false;
+                 float d = Dist3D(atkPos.X, atkPos.Y, atkPos.Z,
+                                  g.LandingPosition.X, g.LandingPosition.Y, g.LandingPosition.Z);
+-                if (d > 200f) return false;
+-                if (IsOnCooldown(g.Id)) return false;
+-                return true;
++                return d <= 200f && !IsOnCooldown(g.Id);
+             })
+             .OrderByDescending(g => FacesThrowDirection(victimPawn, g) ? 1 : 0)
+             .ThenBy(g => vPosForSort == null ? 0f :
+@@ -318,50 +374,76 @@ public partial class NadeSystemPlugin : BasePlugin
+                        g.ProjectilePosition.X, g.ProjectilePosition.Y, g.ProjectilePosition.Z))
+             .ToList();
+ 
+-        // Loop-invariant purchase context; GetRoundSpendCap walks the entity
+-        // table for gamerules, so resolve it once instead of per candidate.
+-        var money = victim.InGameMoneyServices;
+-        if (money == null) return;
+-        bool isCT     = victim.TeamNum == (int)CsTeam.CounterTerrorist;
+-        var costTable = isCT ? CostCT : CostT;
+-        uint botIdx   = (uint)victim.Index;
+-        bool isPoor   = _poorBots.Contains(botIdx);
+-        int  spendCap = GetRoundSpendCap(isCT, isPoor);
+-
+-        foreach (var g in candidates)
++        int limit = teamCooldown ? Math.Max(1, Utilities
++            .FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller")
++            .Count(p => p.IsValid && p.TeamNum == teamNum && vPosForSort != null &&
++                GetActiveLivePawn(p)?.AbsOrigin is { } pos &&
++                Dist3D(vPosForSort.X, vPosForSort.Y, vPosForSort.Z, pos.X, pos.Y, pos.Z) <= 800f)) : candidates.Count;
++        var released = new HashSet<string>();
++        // A moving target may cause a redraw, but must not keep a bot swapping forever.
++        const int maxRedraws = 2;
++        QueueNext(limit, continuing: false, new HashSet<int>(), maxRedraws);
++
++        void QueueNext(int remaining, bool continuing, HashSet<int> failedWeapons, int redrawsLeft)
+         {
+-            if (retaliationSpawned >= retaliationLimit) break;
+-
+-            string gt = g.GrenadeType; // lowercase since LoadDb
+-
+-            if (!costTable.TryGetValue(gt, out int cost)) continue;
+-            if (money.Account < cost) continue;
+-            if (!HasLockedNadeMoney(botIdx, cost)) continue;
+-            // Less mode: enforce per-bot round limits (counts retaliation nades).
+-            if (_botNadesMode == "less" && !LessModeAllows(gt, botIdx)) continue;
+-
+-            if (!_roundSpendPerBot.TryGetValue(botIdx, out int alreadySpent)) alreadySpent = 0;
+-            bool deduct = alreadySpent < spendCap;
+-            if (deduct)
++            if (remaining <= 0 || mode != _botNadesMode || !CanEquipForThrow(victim) ||
++                victim.PlayerPawn?.Raw != victimHandle || victim.TeamNum != teamNum || !attacker.IsValid ||
++                attacker.TeamNum == teamNum || GetActiveLivePawn(attacker)?.AbsOrigin is not { } target) return;
++            bool attempted = false;
++            foreach (var g in candidates)
+             {
+-                money.Account -= cost;
+-                Utilities.SetStateChanged(victim, "CCSPlayerController", "m_pInGameMoneyServices");
+-                _roundSpendPerBot[botIdx] = alreadySpent + cost;
++                string type = g.GrenadeType;
++                if (!Eligible(g, target) || IsLineupReserved(g.Id) || !CanAffordSituationalGrenade(victim, type, out _)) continue;
++                int definition = GrenadeWeapon(type, teamNum).Def;
++                if (failedWeapons.Contains(definition)) continue;
++                attempted = true;
++                if (!TryPrepareThrow(victim, type, () =>
++                {
++                    if (!attacker.IsValid || attacker.TeamNum == teamNum || GetActiveLivePawn(attacker)?.AbsOrigin is not { } currentTarget) return;
++                    if (!continuing && teamCooldown && _retaliationCooldown.GetValueOrDefault(teamNum) > Server.CurrentTime) return;
++                    // Keep the original ordering when the target moves. Changing weapon means a new draw.
++                    foreach (var candidate in candidates)
++                    {
++                        string gt = candidate.GrenadeType;
++                        int nextDefinition = GrenadeWeapon(gt, teamNum).Def;
++                        if (failedWeapons.Contains(nextDefinition) || !Eligible(candidate, currentTarget) ||
++                            (candidate.Id != g.Id && IsLineupReserved(candidate.Id)) ||
++                            !CanAffordSituationalGrenade(victim, gt, out int cost)) continue;
++                        if (nextDefinition != definition)
++                        {
++                            if (redrawsLeft <= 0) continue;
++                            if (_preparedThrows.TryGetValue(botIdx, out var oldDraw))
++                                oldDraw.FollowUp = () =>
++                                {
++                                    _equipRetries.Remove(botIdx);
++                                    QueueNext(remaining, continuing, failedWeapons, redrawsLeft - 1);
++                                };
++                            return;
++                        }
++                        if (!SpawnProjectile(victim, candidate)) continue;
++                        ChargeSituationalGrenade(victim, cost);
++                        released.Add(candidate.Id);
++                        RegisterCooldown(candidate.Id, gt);
++                        if (mode == "normal") IncrementCount(gt, teamNum);
++                        else if (mode == "less") IncrementBotCount(gt, botIdx);
++                        if (teamCooldown) _retaliationCooldown[teamNum] = Server.CurrentTime + 7f;
++                        RecordThrowReleased(botIdx);
++                        if (remaining > 1 && _preparedThrows.TryGetValue(botIdx, out var pending))
++                            pending.FollowUp = () => QueueNext(remaining - 1, continuing: true, new HashSet<int>(), maxRedraws);
++                        break;
++                    }
++                }, holdPosition: true, lineupId: g.Id, retaliation: true, ignoreReplayCooldown: continuing))
++                {
++                    failedWeapons.Add(definition);
++                    continue;
++                }
++                break;
+             }
+-            SpendLockedNadeMoney(botIdx, cost);
+-
+-            RegisterCooldown(g.Id, gt);
+-            SpawnProjectile(victim, g);
+-            // Normal mode: counts retaliation nades toward per-team round limit.
+-            if (_botNadesMode == "normal")
+-                IncrementCount(gt, victim.TeamNum);
+-            // Less mode: counts retaliation nades toward per-bot round limit.
+-            else if (_botNadesMode == "less")
+-                IncrementBotCount(gt, botIdx);
+-            retaliationSpawned++;
++            if (attempted) _equipRetries[botIdx] = Server.CurrentTime + 1f;
+         }
+-        // Write cooldown after retaliation completes (less / normal / more)
+-        if ((_botNadesMode == "normal" || _botNadesMode == "more" || _botNadesMode == "less") && retaliationSpawned > 0)
+-            _retaliationCooldown[teamNum] = Server.CurrentTime + 7f;
++
++        bool Eligible(GrenadeData g, Vector target) => !released.Contains(g.Id) && !IsOnCooldown(g.Id) &&
++            (mode != "less" || LessModeAllows(g.GrenadeType, botIdx)) &&
++            Dist3D(target.X, target.Y, target.Z, g.LandingPosition.X, g.LandingPosition.Y, g.LandingPosition.Z) <= 200f;
+     }
+ }
+diff --git a/NadeSystemPlugin.ZoneDetection.cs b/NadeSystemPlugin.ZoneDetection.cs
+index 87e39df..e4eccbd 100644
+--- a/NadeSystemPlugin.ZoneDetection.cs
++++ b/NadeSystemPlugin.ZoneDetection.cs
+@@ -59,11 +59,15 @@ public partial class NadeSystemPlugin : BasePlugin
+             if (isTakenOver) continue;
+ 
+             if (!bot.PawnIsAlive) continue;
+-            if (_replayBots.Contains((uint)bot.Index)) continue;
+-
+             var pos = pawn.AbsOrigin;
+             if (pos == null) continue;
+ 
++            // Leaving a flash zone counts even while a throw is pending or cooling down.
++            uint botIndex = (uint)bot.Index;
++            if (_botInFlashZone.TryGetValue(botIndex, out var currentInZone))
++                currentInZone.RemoveWhere(id => FindMapGrenade(id, "flash") is not { } flash || !IsStillInThrowZone(bot, flash));
++            if (IsPreparingThrow(botIndex) || IsEquipCoolingDown(botIndex)) continue;
++
+             IReadOnlyList<GrenadeData> nearbyNades = _grenadeZoneGrid.TryGetValue(
+                 GetGrenadeZoneGridCell(pos.X, pos.Y), out var indexedNades)
+                 ? indexedNades
+@@ -71,6 +75,8 @@ public partial class NadeSystemPlugin : BasePlugin
+ 
+             foreach (var g in nearbyNades)
+             {
++                // A pending throw may be cancelled, so don't mark this bot's flash zone yet.
++                if (IsLineupReserved(g.Id)) continue;
+                 var gtype = g.GrenadeType; // lowercase since LoadDb
+                 float viewOffsetZ = 64f;
+                 // 2D distance check (XY plane only)
+@@ -84,9 +90,14 @@ public partial class NadeSystemPlugin : BasePlugin
+                     if (IsOnCooldown(g.Id)) continue;
+                     if (dx * dx + dy * dy > 200f * 200f) continue;
+                     if (MathF.Abs(dz) > 85f) continue;
+-                    RegisterCooldown(g.Id, "decoy");
+-                    SpawnProjectile(bot, g);
+-                    // No _replayBots, no IncrementCount, no money deduction
++                    TryPrepareThrow(bot, "decoy", () =>
++                    {
++                        if (!IsStillInThrowZone(bot, g) || IsOnCooldown(g.Id)) return;
++                        if (!SpawnProjectile(bot, g)) return;
++                        RegisterCooldown(g.Id, "decoy");
++                        RecordThrowReleased((uint)bot.Index);
++                    }, holdPosition: true, lineupId: g.Id);
++                    // No round count or money deduction.
+                     break;
+                 }
+                 // Not DECOY
+@@ -182,14 +193,12 @@ public partial class NadeSystemPlugin : BasePlugin
+                             // within 12s window: apply ratio threshold
+                             if (window.Ratio < 1f && Random.Shared.NextDouble() >= window.Ratio) break;
+                         }
+-                        // Passed — compute new ratio and reset window after TryConditionalReplay succeeds
+-                        // We pass ratio computation into TryConditionalReplay via a pre-check here
+                         var flashEvaluation = EvaluateFlashTargets(bot, g, allControllers);
+                         float ratio = GetFlashRatioThreshold(
+                             flashEvaluation.BlindableEnemies.Count, flashEvaluation.TotalEnemies);
+-                        if (ratio <= 0f) break; // 0% → never throw
++                        if (ratio <= 0f) break;
++                        // This window belongs to the decision, even if the throw is later denied.
+                         _botFlashRatioWindow[bidx] = (Server.CurrentTime + 12f, ratio);
+-
+                         TryConditionalReplay(bot, g, allControllers, flashEvaluation);
+                         break;
+                     }
+@@ -198,25 +207,32 @@ public partial class NadeSystemPlugin : BasePlugin
+                 }
+                 break; // one grenade trigger per bot per scan
+             }
+-            // Clear the flash zone marker for this bot
+-            if (_botInFlashZone.TryGetValue((uint)bot.Index, out var currentInZone))
+-            {
+-                float viewOffsetZLeave = 64f;
+-                currentInZone.RemoveWhere(gid =>
+-                {
+-                    var rec = FindMapGrenade(gid, "flash");
+-                    if (rec == null) return true;
+-                    float dx  = pos.X - rec.ZoneX;
+-                    float dy  = pos.Y - rec.ZoneY;
+-                    float dz  = pos.Z + viewOffsetZLeave - rec.ProjectilePosition.Z;
+-                    // Clear the marker when we leave this zone
+-                    return dx*dx + dy*dy > rec.ZoneRadius * rec.ZoneRadius
+-                        || MathF.Abs(dz) > 85f;
+-                });
+-            }
+         }
+     }
+ 
++    private bool PassesLineupReleaseChecks(CCSPlayerController bot, CCSPlayerPawn pawn, GrenadeData g,
++        List<CCSPlayerController> players)
++    {
++        if (!HasLiveEnemyForTeam(bot.TeamNum, players)) return false;
++        string type = g.GrenadeType;
++        bool max = _botNadesMode == "max";
++        if ((type == "smoke" || type == "flash" && !max) && !FacesThrowDirection(pawn, g)) return false;
++        bool NearSmoke(float range) => _cooldowns.Any(c =>
++            c.ExpiresAt > Server.CurrentTime && FindMapGrenade(c.GrenadeId, "smoke") is { } smoke &&
++            Dist3D(g.LandingPosition.X, g.LandingPosition.Y, g.LandingPosition.Z,
++                smoke.LandingPosition.X, smoke.LandingPosition.Y, smoke.LandingPosition.Z) < range);
++        if (type == "smoke" && NearSmoke(100f)) return false;
++        if (!max) return PassesSituationalCheck(bot, pawn, g, type, players, null, recheck: true);
++        if (type == "flash") return EvaluateFlashTargets(bot, g, players).BlindableEnemies.Count != 0;
++        if (type is "he" or "molotov")
++        {
++            if (FiredRecently(bot, 1f) || type == "molotov" && NearSmoke(200f)) return false;
++            return players.Any(p => p.IsValid && p.TeamNum != bot.TeamNum && GetActiveLivePawn(p)?.AbsOrigin is { } pos &&
++                Dist3D(pos.X, pos.Y, pos.Z, g.LandingPosition.X, g.LandingPosition.Y, g.LandingPosition.Z) <= 300f);
++        }
++        return true;
++    }
++
+     // * Checks whether a team still has at least one living opponent
+     private static bool HasLiveEnemyForTeam(int teamNum, List<CCSPlayerController> allControllers)
+     => allControllers
+diff --git a/README.md b/README.md
+index c000966..ca9eca4 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,13 @@ CS2-Bot-NadeSystem is a plugin based on CounterStrikeSharp that allows bots to r
+ 
+ [Ray-Trace](https://github.com/FUNPLAY-pro-CS2/Ray-Trace)
+ 
++Scripted grenade draws require the BotController native Metamod plugin, the CounterStrikeSharp `BotControllerImpl` plugin, and the matching `shared/BotControllerApi/BotControllerApi.dll`. These ship together in CS2-Bot-Improver. Do not put a second copy of `BotControllerApi.dll` in `plugins/NadeSystem`. To build from a standalone checkout, pass `-p:BotControllerApiPath=<absolute path to the shared DLL>` to `dotnet build`.
++
++# Grenade draws
++Bots equip the matching grenade and hold it briefly before replaying the recorded projectile. The draw time is 1.20 s on Low, 0.90 s on Medium, and 0.60 s on High. The plugin compares the active `overrides/botprofile.vpk` to the three preset files when it loads and when the map changes. An unrecognized preset uses 0.90 s.
++
++The replay does not consume grenades from the bot's normal inventory. If it needs a temporary grenade for the draw, the plugin removes that item afterward. If the bot cannot equip or keep holding the grenade, it cancels the scripted replay. Nearby teammates provide plant and defuse cover, so the bot working on the objective does not have to switch weapons. Without an eligible teammate, the plugin skips that cover throw. Retaliation keeps its original candidate ordering and per-event limit, but equips and releases each grenade separately.
++
+ # Installation
+ 1. Download the latest **RayTrace-MM.tar.gz** and **RayTrace-CSS-API.tar.gz** from [Ray-Trace](https://github.com/FUNPLAY-pro-CS2/Ray-Trace/releases)
+ 

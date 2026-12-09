@@ -1,0 +1,919 @@
+diff --git a/BotBuy.cs b/BotBuy.cs
+index a5aa24d..1a3b73c 100644
+--- a/BotBuy.cs
++++ b/BotBuy.cs
+@@ -3,7 +3,10 @@ using CounterStrikeSharp.API.Core;
+ using CounterStrikeSharp.API.Core.Attributes.Registration;
+ using CounterStrikeSharp.API.Modules.Utils;
+ using CounterStrikeSharp.API.Modules.Cvars;
++using CounterStrikeSharp.API.Modules.Memory;
++using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
+ using CounterStrikeSharp.API.Modules.Timers;
++using Microsoft.Extensions.Logging;
+ using System.Collections.Generic;
+ using System.Linq;
+ 
+@@ -12,7 +15,7 @@ namespace BotBuyPatch;
+ public sealed class BotBuyPatch : BasePlugin
+ {
+     public override string ModuleName        => "BotBuyPatch";
+-    public override string ModuleVersion     => "1.0.16";
++    public override string ModuleVersion     => "1.0.19";
+     public override string ModuleAuthor      => "ed0ard & XBribo";
+     public override string ModuleDescription => "Enable bots to take more buy options";
+ 
+@@ -24,31 +27,229 @@ public sealed class BotBuyPatch : BasePlugin
+     private Dictionary<int, List<string>> _prevWeapons = new();
+     private Dictionary<int, int> _prevMoney = new();
+     private Dictionary<int, int> _prevArmor = new();
++
++    private bool _purchaseFilterHooked;
++    private int _roundGeneration;
++    private readonly HashSet<int> _roundNativeBuyers = new();
++    private readonly HashSet<(int UserId, uint WeaponHandle)> _roundPurchases = new();
++
++    private enum BuyRound { Regular, NewHalf, CompetitivePistol, CasualPistol, OvertimeStart }
++    private enum PistolBuy { Armor, Dualies, P250, Utility }
++
++    public override void Load(bool hotReload)
++    {
++        try
++        {
++            VirtualFunctions.CCSPlayer_ItemServices_CanAcquireFunc.Hook(OnCanAcquire, HookMode.Pre);
++            _purchaseFilterHooked = true;
++        }
++        catch (Exception ex)
++        {
++            Logger.LogError(ex, "BotBuy requires the native purchase filter. Check CounterStrikeSharp gamedata compatibility.");
++            throw;
++        }
++
++        if (hotReload && !IsRushMap(Server.MapName) && GetGameRules()?.BuyTimeEnded == false)
++        {
++            var round = GetBuyRound();
++            if (IsPistolRound(round)) SchedulePistolBuys(round, recoveringAfterReload: true);
++        }
++    }
++
++    public override void Unload(bool hotReload)
++    {
++        if (_purchaseFilterHooked)
++            VirtualFunctions.CCSPlayer_ItemServices_CanAcquireFunc.Unhook(OnCanAcquire, HookMode.Pre);
++    }
++
++    private static bool HasForcedLoadout()
++        => !string.IsNullOrEmpty(ConVar<string>.Find("bot_loadout")?.Value);
++
++    private static bool SkipScriptedBuying()
++        => IsRushMode(Server.MapName, ConVar<string>.Find("mp_bot_ai_bt")?.Value);
++
++    private static bool IsRushMap(string map) => map is "aim_rush" or "rush_001";
++
++    private static bool IsRushMode(string map, string? behaviorTree) =>
++        IsRushMap(map) || string.Equals(behaviorTree, "scripts/ai/rush/bt_default.kv3", StringComparison.OrdinalIgnoreCase);
++
++    private static HookResult OnCanAcquire(DynamicHook hook)
++    {
++        var method = (AcquireMethod)hook.GetParam<int>(2);
++        if (method is not (AcquireMethod.Buy or AcquireMethod.BuyWithCtrl))
++            return HookResult.Continue;
++
++        var services = hook.GetParam<CCSPlayer_ItemServices>(0);
++        var item = hook.GetParam<CEconItemView>(1);
++        if (services == null || services.Handle == nint.Zero || item == null || item.Handle == nint.Zero)
++            return HookResult.Continue;
++
++        var pawn = services.Pawn.Value;
++        if (pawn == null || !pawn.IsValid) return HookResult.Continue;
++        var controller = pawn.Controller.Value?.As<CCSPlayerController>();
++        if (controller == null || !controller.IsValid || !controller.IsBot || HasForcedLoadout())
++            return HookResult.Continue;
++
++        // Pistol rounds are handled exclusively by the scripted plan, including armor
++        // and utility. Other rounds keep normal engine rules within the allowed items.
++        bool pistolRound = !SkipScriptedBuying() && IsPistolRound(GetBuyRound());
++        if (IsNativePurchaseAllowed(item.ItemDefinitionIndex, pistolRound))
++            return HookResult.Continue;
++
++        hook.SetReturn((int)AcquireResult.NotAllowedByProhibition);
++        return HookResult.Stop;
++    }
++
++    // These are CS2 item definition indices, not the API's CsItem enum values.
++    private static bool IsRegularBuyGun(ushort id) => id is
++        1 or 3 or 30 or 36 or                 // Deagle, Five-SeveN, Tec-9, P250
++        17 or 33 or 34 or                     // MAC-10, MP7, MP9
++        10 or 13 or 16 or 60 or 7 or 8 or     // FAMAS, Galil, M4A4, M4A1-S, AK-47, AUG
++        9 or 40;                             // AWP, SSG 08
++
++    private static bool IsNativePurchaseAllowed(ushort id, bool pistolRound)
++        => !pistolRound && (IsRegularBuyGun(id) || id is
++            43 or 44 or 45 or 46 or 47 or 48 or // flash, HE, smoke, molotov, decoy, incendiary
++            50 or 51 or 52 or 54 or 55 or 56 or 57 // armor, night vision, kits and healthshot
++        );
++
++    private static CCSGameRules? GetGameRules() => Utilities
++        .FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules")
++        .FirstOrDefault()?.GameRules;
++
++    private static BuyRound GetBuyRound()
++    {
++        var rules = GetGameRules();
++        if (rules == null || rules.WarmupPeriod) return BuyRound.Regular;
++
++        return ClassifyRound(rules.TotalRoundsPlayed, rules.OvertimePlaying > 0,
++            ConVar<bool>.Find("mp_halftime")?.Value == true,
++            ConVar<int>.Find("mp_maxrounds")?.Value ?? 24,
++            ConVar<int>.Find("mp_overtime_maxrounds")?.Value ?? 6,
++            ConVar<int>.Find("mp_startmoney")?.Value ?? 800);
++    }
++
++    private static BuyRound ClassifyRound(int played, bool overtime, bool halftime, int maxRounds, int otMaxRounds, int startMoney)
++    {
++        if (maxRounds <= 0) maxRounds = 24;
++        if (overtime)
++        {
++            int overtimeRound = played - maxRounds;
++            int otHalf = Math.Max(1, (otMaxRounds > 0 ? otMaxRounds : 6) / 2);
++            return overtimeRound >= 0 && overtimeRound % otHalf == 0
++                ? BuyRound.OvertimeStart : BuyRound.Regular;
++        }
++        if (played != 0 && !(halftime && played == maxRounds / 2)) return BuyRound.Regular;
++        return startMoney switch
++        {
++            800 => BuyRound.CompetitivePistol,
++            1000 => BuyRound.CasualPistol,
++            _ => BuyRound.NewHalf
++        };
++    }
++
++    private static bool IsPistolRound(BuyRound round)
++        => round is BuyRound.CompetitivePistol or BuyRound.CasualPistol;
++
++    private static PistolBuy PickPistolBuy(BuyRound round, bool ct, int roll)
++    {
++        if (round == BuyRound.CompetitivePistol)
++        {
++            if (roll < 50) return PistolBuy.Armor;
++            if (roll < 65) return PistolBuy.Dualies;
++            if (!ct && roll < 77) return PistolBuy.P250;
++        }
++        else
++        {
++            if (roll < 30) return PistolBuy.Dualies;
++            if (!ct && roll < 55) return PistolBuy.P250;
++        }
++        return PistolBuy.Utility;
++    }
++
++    private void AddRoundBuyTimer(float delay, Action buy)
++    {
++        int generation = _roundGeneration;
++        AddTimer(delay, () =>
++        {
++            if (generation != _roundGeneration || SkipScriptedBuying() || HasForcedLoadout() || GetGameRules()?.BuyTimeEnded != false)
++                return;
++            buy();
++        }, TimerFlags.STOP_ON_MAPCHANGE);
++    }
++
++    private static bool ShouldApplyPistolPlan(bool boughtThisRound, bool recoveringAfterReload, int account, int openingMoney)
++        => !boughtThisRound && (!recoveringAfterReload || account == openingMoney);
++
++    private void SchedulePistolBuys(BuyRound round, bool recoveringAfterReload = false)
++    {
++        int generation = _roundGeneration;
++        int openingMoney = round == BuyRound.CompetitivePistol ? 800 : 1000;
++        void Attempt()
++        {
++            if (generation != _roundGeneration || GetBuyRound() != round || GetGameRules()?.BuyTimeEnded != false)
++                return;
++
++            // The mode or manual loadout may change within this buy window. Keep
++            // one pending attempt and stop after the plan has been applied.
++            if (SkipScriptedBuying() || HasForcedLoadout())
++            {
++                AddTimer(0.4f, Attempt, TimerFlags.STOP_ON_MAPCHANGE);
++                return;
++            }
++
++            foreach (var p in Utilities.FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller"))
++            {
++                if (!p.IsValid || !p.IsBot || !p.PawnIsAlive || p.InGameMoneyServices == null ||
++                    p.Team is not (CsTeam.CounterTerrorist or CsTeam.Terrorist)) continue;
++                // Use observed purchases for live transitions. Only a hot reload
++                // lacks the previous plugin instance's purchase history.
++                if (!ShouldApplyPistolPlan(p.UserId is int userId && _roundNativeBuyers.Contains(userId),
++                    recoveringAfterReload, p.InGameMoneyServices.Account, openingMoney)) continue;
++
++                bool ct = p.Team == CsTeam.CounterTerrorist;
++                switch (PickPistolBuy(round, ct, Random.Shared.Next(100)))
++                {
++                    case PistolBuy.Armor:
++                        Buy(p, "item_kevlar");
++                        break;
++                    case PistolBuy.Dualies:
++                        BuyPistolUpgrade(p, "weapon_elite");
++                        break;
++                    case PistolBuy.P250:
++                        BuyPistolUpgrade(p, "weapon_p250");
++                        break;
++                    case PistolBuy.Utility:
++                        BuyPistolRoundUtility(p);
++                        break;
++                }
++            }
++        }
++        AddTimer(0.4f, Attempt, TimerFlags.STOP_ON_MAPCHANGE);
++    }
+ //----------------------------------------------------------------------------------------------
+     [GameEventHandler]
+     public HookResult OnItemPurchase(EventItemPurchase @event, GameEventInfo info)
+     {
+         var player = @event.Userid;
+-        if (player == null || !player.IsValid || !player.IsBot ||
+-            player.SteamID == 0 || CoreConfig.FollowCS2ServerGuidelines)
++        if (player == null || !player.IsValid || !player.IsBot || player.UserId is not int userId)
+             return HookResult.Continue;
+ 
++        _roundNativeBuyers.Add(userId);
+         var weapons = player.PlayerPawn.Value?.WeaponServices?.MyWeapons;
+         if (weapons == null) return HookResult.Continue;
+ 
+         string weaponName = @event.Weapon.StartsWith("weapon_")
+             ? @event.Weapon : "weapon_" + @event.Weapon;
+-        foreach (var handle in weapons)
+-        {
+-            var weapon = handle.Value;
+-            if (weapon == null || !weapon.IsValid || weapon.DesignerName != weaponName) continue;
+-
+-            var csWeapon = weapon.As<CCSWeaponBase>();
+-            // Do not claim a previously owned weapon when handling native purchases.
+-            if (csWeapon.PrevOwner.IsValid || csWeapon.OriginalOwnerXuidLow != 0 ||
+-                csWeapon.OriginalOwnerXuidHigh != 0) continue;
++        var matches = weapons.Where(h => h.Value is { IsValid: true } w && w.DesignerName == weaponName).ToArray();
++        if (matches.Length != 1) return HookResult.Continue;
+ 
+-            SetWeaponOriginalOwner(csWeapon, player);
++        var csWeapon = matches[0].Value!.As<CCSWeaponBase>();
++        if (!csWeapon.PrevOwner.IsValid)
++        {
++            _roundPurchases.Add((userId, matches[0].Raw));
++            if (csWeapon.OriginalOwnerXuidLow == 0 && csWeapon.OriginalOwnerXuidHigh == 0)
++                SetWeaponOriginalOwner(csWeapon, player);
+         }
+         return HookResult.Continue;
+     }
+@@ -83,6 +284,7 @@ public sealed class BotBuyPatch : BasePlugin
+     [GameEventHandler]
+     public HookResult OnRoundEnd(EventRoundEnd @event, GameEventInfo info)
+     {
++        _roundGeneration++;
+         SavePreviousInventory();
+ 
+         return HookResult.Continue;
+@@ -91,8 +293,15 @@ public sealed class BotBuyPatch : BasePlugin
+     [GameEventHandler]
+     public HookResult OnRoundStart(EventRoundStart @event, GameEventInfo info)
+     {
+-        // Don't Buy on Aim_Rush or Rush_001
+-        if (Server.MapName == "aim_rush" || Server.MapName == "rush_001") return HookResult.Continue;
++        _roundGeneration++;
++        _roundNativeBuyers.Clear();
++        _roundPurchases.Clear();
++        if (IsRushMap(Server.MapName)) return HookResult.Continue;
++
++        var round = GetBuyRound();
++        bool rush = SkipScriptedBuying();
++        if (IsPistolRound(round)) SchedulePistolBuys(round);
++        if (rush || HasForcedLoadout()) return HookResult.Continue;
+ 
+         List<CCSPlayerController> allPlayers = new();
+         List<CCSPlayerController> allCT = new();
+@@ -123,11 +332,6 @@ public sealed class BotBuyPatch : BasePlugin
+         _poorPlayersByTeam[CsTeam.CounterTerrorist] = poorCT;
+         _poorPlayersByTeam[CsTeam.Terrorist] = poorT;
+ 
+-        ConVar<string>? botLoadout = ConVar<string>.Find("bot_loadout");
+-        if (botLoadout != null && !string.IsNullOrEmpty(botLoadout.Value))
+-        {
+-            return HookResult.Continue;
+-        }
+         // Swap HKP2000
+         foreach (var player in allPlayers.Where(p => p.IsValid && p.IsBot))
+         {
+@@ -143,8 +347,9 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+         bool allTInRange = tBots.Count > 0 && tBots.All(p =>
+             p.InGameMoneyServices != null && p.InGameMoneyServices.Account > 1000 && p.InGameMoneyServices.Account < 2800);
+-        AddTimer(0.4f, () =>
++        AddRoundBuyTimer(0.4f, () =>
+         {
++            if (IsPistolRound(round)) return;
+             if (allCtInRange)
+             {
+                 float roll = Random.Shared.NextSingle();
+@@ -191,7 +396,7 @@ public sealed class BotBuyPatch : BasePlugin
+             if (initialGun != "weapon_scar20" && initialGun != "weapon_g3sg1") continue;
+ 
+             var copyPlayer = player;
+-            AddTimer(0.5f, () =>
++            AddRoundBuyTimer(0.5f, () =>
+             {
+                 if (!copyPlayer.IsValid) return;
+                 var p2 = copyPlayer.PlayerPawn.Value;
+@@ -218,7 +423,7 @@ public sealed class BotBuyPatch : BasePlugin
+             }
+             else if (rand < 0.53f)
+             {
+-                AddTimer(0.4f, () =>
++                AddRoundBuyTimer(0.4f, () =>
+                 {
+                     if (!copyPlayer.IsValid) return;
+                     Swap(copyPlayer, "weapon_aug", "weapon_m4a1");
+@@ -226,147 +431,39 @@ public sealed class BotBuyPatch : BasePlugin
+             }
+             else
+             {
+-                AddTimer(0.4f, () =>
++                AddRoundBuyTimer(0.4f, () =>
+                 {
+                     if (!copyPlayer.IsValid) return;
+                     Swap(copyPlayer, "weapon_aug", "weapon_m4a1_silencer");
+                 });
+             }
+         }
+-        // Swap P90
+-        AddTimer(0.4f, () =>
+-        {
+-            foreach (var p in allPlayers)
+-            {
+-                if (!p.IsValid) continue; // controller captured at round_start may be gone (bot kicked / player left)
+-                var pawn = p.PlayerPawn.Value;
+-                if (pawn == null || !pawn.IsValid || pawn.WeaponServices == null) continue;
+-
+-                var weapon = pawn.WeaponServices.ActiveWeapon.Value;
+-                if (weapon == null || weapon.DesignerName != "weapon_p90") continue;
+-
+-                float roll = Random.Shared.NextSingle();
+-                if (roll < 0.3f) Swap(p, "weapon_p90", "weapon_bizon");
+-                else if (roll < 0.4f) Swap(p, "weapon_p90", "weapon_mp7");
+-                else if (roll < 0.5f) Swap(p, "weapon_p90", "weapon_mp5sd");
+-                else if (roll < 0.6f) Swap(p, "weapon_p90", "weapon_ump45");
+-            }
+-        });
+-        // Swap XM1014
+-        AddTimer(0.4f, () =>
+-        {
+-            foreach (var p in allPlayers)
+-            {
+-                if (!p.IsValid) continue; // controller captured at round_start may be gone (bot kicked / player left)
+-                var pawn = p.PlayerPawn.Value;
+-                if (pawn == null || !pawn.IsValid || pawn.WeaponServices == null) continue;
+-
+-                var weapon = pawn.WeaponServices.ActiveWeapon.Value;
+-                if (weapon == null || weapon.DesignerName != "weapon_xm1014") continue;
+-
+-                float roll = Random.Shared.NextSingle();
+-                if (roll < 0.5f)
+-                {
+-                    Swap(p, "weapon_xm1014", "weapon_negev");
+-                }
+-                else if (p.Team == CsTeam.CounterTerrorist && roll < 0.6f)
+-                {
+-                    Swap(p, "weapon_xm1014", "weapon_mag7");
+-                }
+-                else if (p.Team == CsTeam.Terrorist && roll < 0.65f)
+-                {
+-                    Swap(p, "weapon_xm1014", "weapon_sawedoff");
+-                }
+-            }
+-        });
+-        // Swap SSG08
+-        AddTimer(0.4f, () =>
++        // Keep the permitted SSG 08 to SMG swaps, with their original probability.
++        AddRoundBuyTimer(0.4f, () =>
+         {
+             if (ConVar<float>.Find("sv_gravity")?.Value == 230f) return;
+             foreach (var p in allPlayers)
+             {
+-                if (!p.IsValid) continue; // controller captured at round_start may be gone (bot kicked / player left)
+-                var pawn = p.PlayerPawn.Value;
+-                if (pawn == null || !pawn.IsValid || pawn.WeaponServices == null) continue;
+-
+-                var weapon = pawn.WeaponServices.ActiveWeapon.Value;
+-                if (weapon == null || weapon.DesignerName != "weapon_ssg08") continue;
++                if (!p.IsValid || !p.IsBot) continue;
++                var weapon = p.PlayerPawn.Value?.WeaponServices?.ActiveWeapon.Value;
++                if (weapon == null || !weapon.IsValid || weapon.DesignerName != "weapon_ssg08") continue;
+ 
+                 float roll = Random.Shared.NextSingle();
+-
+-                if (roll < 0.05f)
+-                {
+-                    if (p.Team == CsTeam.CounterTerrorist)
+-                    {
+-                        Refund(p, "weapon_usp_silencer");
+-                        Refund(p, "weapon_hkp2000");
+-                    }
+-                    else
+-                    {
+-                        Refund(p, "weapon_glock");
+-                    }
+-                    Swap(p, "weapon_ssg08", "weapon_deagle");
+-                }
+-                else if (roll < 0.45f)
+-                {
+-                    if (p.Team == CsTeam.Terrorist)
+-                        Swap(p, "weapon_ssg08", "weapon_mac10");
+-                    else
+-                        Swap(p, "weapon_ssg08", "weapon_mp9");
+-                }
+-            }
+-        });
+-        // Big Advantage
+-        AddTimer(0.6f, () =>
+-        {
+-            if (!IsFirstRoundOfHalf())  
+-            {
+-                foreach (var p in allPlayers)
+-                {
+-                    if (!p.IsValid || p.InGameMoneyServices == null || p.InGameMoneyServices.Account < 5200)
+-                        continue;
+-
+-                    var pawn = p.PlayerPawn.Value;
+-                    if (pawn == null || !pawn.IsValid)
+-                        continue;
+-
+-                    var weaponServices = pawn.WeaponServices;
+-                    if (weaponServices == null)
+-                        continue;
+-
+-                    var activeWeapon = weaponServices.ActiveWeapon.Value;
+-                    if (activeWeapon == null)
+-                        continue;
+-
+-                    var currentWeapon = activeWeapon.DesignerName;
+-                    if (string.IsNullOrEmpty(currentWeapon))
+-                        continue;
+-
+-                    float roll = Random.Shared.NextSingle();
+-
+-                    if (roll < 0.10f)
+-                    {
+-                        string newGun = p.Team == CsTeam.CounterTerrorist ? "weapon_scar20" : "weapon_g3sg1";
+-                        Swap(p, currentWeapon, newGun);
+-                    }
+-                    else if (roll < 0.14f)
+-                    {
+-                        Swap(p, currentWeapon, "weapon_m249");
+-                    }
+-                }
++                if (roll >= 0.05f && roll < 0.45f)
++                    Swap(p, "weapon_ssg08", p.Team == CsTeam.Terrorist ? "weapon_mac10" : "weapon_mp9");
+             }
+         });
+         // Buy Defuser
+-        AddTimer(3.0f, () =>
++        AddRoundBuyTimer(3.0f, () =>
+         {
++            if (IsPistolRound(round)) return;
+             foreach (var p in allCT)
+             {
+                 if (!p.IsValid) continue;
+                 if (p.InGameMoneyServices == null) continue;
+ 
+                 bool isPoor = _poorPlayersByTeam[CsTeam.CounterTerrorist].Contains(p);
+-                // Don't buy defuser if poor // Exception: pistol round with 500 left
+-                if (isPoor && !(IsFirstRoundOfHalf() && p.InGameMoneyServices.Account == 500))
++                if (isPoor)
+                     continue;
+ 
+                 if (p.InGameMoneyServices.Account < 400)
+@@ -383,117 +480,28 @@ public sealed class BotBuyPatch : BasePlugin
+                 Buy(p, "item_defuser");
+             }
+         });
+-        // Don't buy Armor if it's above 40
+-        AddTimer(1.0f, () =>
++        // Overtime opening buy.
++        if (round == BuyRound.OvertimeStart)
+         {
+-            if (!IsFirstRoundOfHalf())  
++            AddRoundBuyTimer(0.4f, () =>
+             {
+                 foreach (var p in allPlayers)
+                 {
+-                    if (!p.IsValid || p.PlayerPawn.Value == null) continue;
+-
+-                    var pawn = p.PlayerPawn.Value;
+-                    var (_, _, prevArmor) = PreviousInventory(p);
+-
+-                    if (pawn.ItemServices == null || pawn.ItemServices.Handle == nint.Zero)
+-                    continue;
+-                    var itemServices = new CCSPlayer_ItemServices(pawn.ItemServices.Handle);
+-
+-                    int currentArmor = pawn.ArmorValue;
+-
+-                    if (prevArmor > 40 && prevArmor <= 99 && currentArmor > 99 && itemServices.HasHelmet)
+-                    {
+-                        Refund(p, "item_assaultsuit");
+-                        p.GiveNamedItem("item_assaultsuit");
+-                        ref int armorValue = ref pawn.ArmorValue;
+-                        armorValue = prevArmor;
+-                        Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_ArmorValue");
+-                    }
++                    if (!p.IsValid || !p.IsBot || !p.PawnIsAlive || p.InGameMoneyServices == null ||
++                        p.Team is not (CsTeam.CounterTerrorist or CsTeam.Terrorist) || HasPrimaryWeapon(p)) continue;
++                    int roll = Random.Shared.Next(100);
++                    string rifle = p.Team == CsTeam.CounterTerrorist
++                        ? (roll < 35 ? "weapon_m4a1" : "weapon_m4a1_silencer") : "weapon_ak47";
++                    Buy(p, "item_assaultsuit");
++                    if (roll < 70 || !Buy(p, "weapon_awp"))
++                        Buy(p, rifle);
+                 }
+-            }
+-        });
+-        // Special Rounds Buy Assistant
+-        AddTimer(0.4f, () =>
+-        {
+-            if (IsFirstRoundOfHalf())
+-            {
+-                foreach (var p in allPlayers)
+-                {
+-                    if (!p.IsValid || p.InGameMoneyServices == null) continue;
+-                    int money = p.InGameMoneyServices.Account;
+-                    float r = Random.Shared.NextSingle();
+-
+-                    // Comp Pistol Rounds
+-                    if (money == 800)
+-                    {
+-                        if (p.Team == CsTeam.CounterTerrorist)
+-                        {
+-                            if (r < 0.50f)  Buy(p, "item_kevlar");    // 50%
+-                            else if (r < 0.65f) { Swap(p, "weapon_usp_silencer", "weapon_elite"); Swap(p, "weapon_hkp2000", "weapon_elite"); } // 15%
+-                            else if (r < 0.75f) { Swap(p, "weapon_usp_silencer", "weapon_p250"); Swap(p, "weapon_hkp2000", "weapon_p250"); }   // 10%
+-                            else if (r < 0.83f) { Swap(p, "weapon_usp_silencer", "weapon_deagle"); Swap(p, "weapon_hkp2000", "weapon_deagle"); } // 8%
+-                            else if (r < 0.91f) { Swap(p, "weapon_usp_silencer", "weapon_cz75a"); Swap(p, "weapon_hkp2000", "weapon_cz75a"); }   // 8%
+-                            else if (r < 0.98f) { Swap(p, "weapon_usp_silencer", "weapon_fiveseven"); Swap(p, "weapon_hkp2000", "weapon_fiveseven"); } //7%
+-                            else if (r < 1.00f) { Swap(p, "weapon_usp_silencer", "weapon_revolver"); Swap(p, "weapon_hkp2000", "weapon_revolver"); } //2%
+-                        }
+-                        else
+-                        {
+-                            if (r < 0.50f)  Buy(p, "item_kevlar");    // 50%
+-                            else if (r < 0.65f) Swap(p, "weapon_glock", "weapon_elite"); //15%
+-                            else if (r < 0.77f) Swap(p, "weapon_glock", "weapon_p250");  //12%
+-                            else if (r < 0.85f) Swap(p, "weapon_glock", "weapon_deagle");//8%
+-                            else if (r < 0.87f) Swap(p, "weapon_glock", "weapon_revolver");//2%
+-                            else if (r < 1.00f) Swap(p, "weapon_glock", "weapon_tec9");//13%
+-                        }
+-                    }
+-
+-                    // Casual Pistol Rounds
+-                    else if (money == 1000)
+-                    {
+-                        if (p.Team == CsTeam.CounterTerrorist)
+-                        {
+-                            if (r < 0.20f)  { Swap(p, "weapon_usp_silencer", "weapon_elite"); Swap(p, "weapon_hkp2000", "weapon_elite"); } //20%
+-                            else if (r < 0.50f) { Swap(p, "weapon_usp_silencer", "weapon_deagle"); Swap(p, "weapon_hkp2000", "weapon_deagle"); } //30%
+-                            else if (r < 0.65f) { Swap(p, "weapon_usp_silencer", "weapon_cz75a"); Swap(p, "weapon_hkp2000", "weapon_cz75a"); } //15%
+-                            else if (r < 0.95f) { Swap(p, "weapon_usp_silencer", "weapon_fiveseven"); Swap(p, "weapon_hkp2000", "weapon_fiveseven"); } //30%
+-                            else if (r < 1.00f) { Swap(p, "weapon_usp_silencer", "weapon_revolver"); Swap(p, "weapon_hkp2000", "weapon_revolver"); } //5%
+-                        }
+-                        else
+-                        {
+-                            if (r < 0.20f)  Swap(p, "weapon_glock", "weapon_elite"); //20%
+-                            else if (r < 0.30f) Swap(p, "weapon_glock", "weapon_p250"); //10%
+-                            else if (r < 0.55f) Swap(p, "weapon_glock", "weapon_deagle");//25%
+-                            else if (r < 0.60f) Swap(p, "weapon_glock", "weapon_revolver");//5%
+-                            else if (r < 1.00f) Swap(p, "weapon_glock", "weapon_tec9");//40%
+-                        }
+-                    }
+-
+-                    // First Round in OT
+-                    else if (money == 10000)
+-                    {
+-                        Buy(p, "item_assaultsuit");
+-
+-                        if (p.Team == CsTeam.CounterTerrorist)
+-                        {
+-                            if (r < 0.35f)  Buy(p, "weapon_m4a1");
+-                            else if (r < 0.70f) Buy(p, "weapon_m4a1_silencer");
+-                            else if (r < 0.90f) Buy(p, "weapon_awp");
+-                            else if (r < 1.00f) Buy(p, "weapon_scar20");
+-                        }
+-                        else
+-                        {
+-                            if (r < 0.70f)  Buy(p, "weapon_ak47");
+-                            else if (r < 0.90f) Buy(p, "weapon_awp");
+-                            else if (r < 1.00f) Buy(p, "weapon_g3sg1");
+-                        }
+-                    }
+-                }
+-            }
+-        });
++            });
++        }
+         // Drop Weapons
+-        AddTimer(2.0f, () =>
++        AddRoundBuyTimer(2.0f, () =>
+         {
+-            if (!IsFirstRoundOfHalf())  
++            if (round == BuyRound.Regular)
+             {
+                 foreach (var team in new[] { CsTeam.CounterTerrorist, CsTeam.Terrorist })
+                 {
+@@ -552,8 +560,9 @@ public sealed class BotBuyPatch : BasePlugin
+             }
+         });
+         // Armor Gift Cycle: richest non-poor bot buys armor for a random unarmored teammate
+-        AddTimer(2.5f, () =>
++        AddRoundBuyTimer(2.5f, () =>
+         {
++            if (IsPistolRound(round)) return;
+             foreach (var team in new[] { CsTeam.CounterTerrorist, CsTeam.Terrorist })
+             {
+                 _poorPlayersByTeam.TryGetValue(team, out var poor);
+@@ -599,11 +608,8 @@ public sealed class BotBuyPatch : BasePlugin
+     [GameEventHandler]
+     public HookResult OnRoundFreezeEnd(EventRoundFreezeEnd @event, GameEventInfo info)
+     {
+-        ConVar<string>? botLoadout = ConVar<string>.Find("bot_loadout");
+-        if (botLoadout != null && !string.IsNullOrEmpty(botLoadout.Value))
+-        {
++        if (SkipScriptedBuying() || HasForcedLoadout())
+             return HookResult.Continue;
+-        }
+ 
+         // Don't save money in the last round of each half
+         var ecoLimitCvar = ConVar<int>.Find("bot_eco_limit");
+@@ -633,39 +639,12 @@ public sealed class BotBuyPatch : BasePlugin
+         return HookResult.Continue;
+     }
+ //----------------------------------------------------------------------------------------------
+-    private bool HasPrimaryWeapon(CCSPlayerController player)
++    private static bool HasPrimaryWeapon(CCSPlayerController player)
+     {
+-        if (!player.IsValid || player.PlayerPawn.Value == null)
+-            return false;
+-
+-        var pawn = player.PlayerPawn.Value;
+-        if (pawn.WeaponServices == null)
+-            return false;
+-
+-        var activeWeapon = pawn.WeaponServices.ActiveWeapon;
+-        if (!activeWeapon.IsValid || activeWeapon.Value == null)
+-            return false;
+-
+-        var weaponName = activeWeapon.Value.DesignerName;
+-        if (string.IsNullOrEmpty(weaponName)) return false;
+-
+-        return weaponName.StartsWith("weapon_ak") ||
+-            weaponName.StartsWith("weapon_m4") ||
+-            weaponName.StartsWith("weapon_aug") ||
+-            weaponName.StartsWith("weapon_galilar") ||
+-            weaponName.StartsWith("weapon_famas") ||
+-            weaponName.StartsWith("weapon_awp") ||
+-            weaponName.StartsWith("weapon_ssg08") ||
+-            weaponName.StartsWith("weapon_mp") ||
+-            weaponName.StartsWith("weapon_ump") ||
+-            weaponName.StartsWith("weapon_p90") ||
+-            weaponName.StartsWith("weapon_bizon") ||
+-            weaponName.StartsWith("weapon_nova") ||
+-            weaponName.StartsWith("weapon_mag7") ||
+-            weaponName.StartsWith("weapon_sawedoff") ||
+-            weaponName.StartsWith("weapon_xm1014") ||
+-            weaponName.StartsWith("weapon_negev") ||
+-            weaponName.StartsWith("weapon_m249");
++        if (!player.IsValid) return false;
++        return player.PlayerPawn.Value?.WeaponServices?.MyWeapons.Any(handle =>
++            handle.Value is { IsValid: true } weapon &&
++            weapon.As<CCSWeaponBase>().VData?.GearSlot == gear_slot_t.GEAR_SLOT_RIFLE) == true;
+     }
+ 
+ //----------------------------------------------------------------------------------------------
+@@ -680,6 +659,56 @@ public sealed class BotBuyPatch : BasePlugin
+         Utilities.SetStateChanged(weapon, "CEconEntity", "m_OriginalOwnerXuidHigh");
+     }
+ 
++    private static bool IsConfiguredStarter(CCSPlayerController player, string itemName)
++    {
++        string? configured = player.Team switch
++        {
++            CsTeam.CounterTerrorist => ConVar<string>.Find("mp_ct_default_secondary")?.Value,
++            CsTeam.Terrorist => ConVar<string>.Find("mp_t_default_secondary")?.Value,
++            _ => null
++        };
++        return MatchesStarterPistol(configured, itemName);
++    }
++
++    private static bool MatchesStarterPistol(string? configured, string itemName) => itemName switch
++    {
++        "weapon_glock" => configured == "weapon_glock",
++        "weapon_hkp2000" or "weapon_usp_silencer" => configured is "weapon_hkp2000" or "weapon_usp_silencer",
++        _ => false
++    };
++
++    private void BuyPistolUpgrade(CCSPlayerController player, string upgrade)
++    {
++        var services = player.PlayerPawn.Value?.WeaponServices;
++        if (services == null) return;
++
++        var pistol = services.MyWeapons.Select(handle => handle.Value).FirstOrDefault(weapon =>
++            weapon is { IsValid: true } && weapon.As<CCSWeaponBase>().VData?.GearSlot == gear_slot_t.GEAR_SLOT_PISTOL);
++        if (pistol == null)
++            Buy(player, upgrade);
++        else if (pistol.DesignerName is "weapon_glock" or "weapon_hkp2000" or "weapon_usp_silencer")
++            Swap(player, pistol.DesignerName, upgrade);
++        // Do not replace a manually equipped or picked-up sidearm on resuming automatic buys.
++    }
++
++    // 手枪局道具分支：烟+闪 或 雷+闪 各半（$800/$1000 预算内最现实的组合）
++    private void BuyPistolRoundUtility(CCSPlayerController p)
++    {
++        if (Random.Shared.Next(2) == 0)
++        {
++            Buy(p, "weapon_smokegrenade");
++            Buy(p, "weapon_flashbang");
++        }
++        else
++        {
++            Buy(p, "weapon_hegrenade");
++            Buy(p, "weapon_flashbang");
++        }
++    }
++
++    private static bool NeedsArmorUpgrade(int armor, bool hasHelmet, bool buysHelmet)
++        => armor < 100 || (buysHelmet && !hasHelmet);
++
+     private bool Buy(CCSPlayerController player, string itemName)
+     {
+         if (!player.IsValid || !player.IsBot || player.InGameMoneyServices == null)
+@@ -698,39 +727,35 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+         switch (itemName)
+         {
+-            case "item_kevlar":              price = 650; break;
+-            case "item_assaultsuit":         price = armor > 99 ? 350 : 1000; break;
++            case "item_kevlar":
++                if (!NeedsArmorUpgrade(armor, hasHelmet: false, buysHelmet: false)) return false;
++                price = 650;
++                break;
++            case "item_assaultsuit":
++                bool hasHelmet = pawn.ItemServices?.As<CCSPlayer_ItemServices>().HasHelmet == true;
++                if (!NeedsArmorUpgrade(armor, hasHelmet, buysHelmet: true)) return false;
++                price = armor >= 100 ? 350 : 1000;
++                break;
+ 
+             case "item_defuser":             price = 400; canBuy = isCT; break;
+-            case "weapon_taser":             price = 200; break;
+ 
+             case "weapon_glock":             canBuy = isT; break;
+             case "weapon_hkp2000":           canBuy = isCT; break;
+             case "weapon_usp_silencer":      canBuy = isCT; break;
+-            case "weapon_elite":             price = 300;  break;
+-            case "weapon_p250":              price = 300;  break;
+-            case "weapon_tec9":              price = 500;  canBuy = isT; break;
+-            case "weapon_fiveseven":         price = 500;  canBuy = isCT; break;
+-            case "weapon_deagle":            price = 700;  break;
+-            case "weapon_cz75a":             price = 500;  break;
+-            case "weapon_revolver":          price = 600;  break;
++            case "weapon_elite":             price = 300; canBuy = IsPistolRound(GetBuyRound()); break;
++            case "weapon_p250":              price = 300; break;
++            case "weapon_tec9":              price = 500; canBuy = isT; break;
++            case "weapon_fiveseven":         price = 500; canBuy = isCT; break;
++
++            case "weapon_flashbang":         price = 200; break;
++            case "weapon_smokegrenade":      price = 300; break;
++            case "weapon_hegrenade":         price = 300; break;
+ 
+             case "weapon_mac10":             price = 1050; canBuy = isT; break;
+             case "weapon_mp9":               price = 1250; canBuy = isCT; break;
+-            case "weapon_mp7":               price = 1500; break;
+-            case "weapon_mp5sd":             price = 1500; break;
+-            case "weapon_ump45":             price = 1200; break;
+-            case "weapon_bizon":             price = 1400; break;   
+-            case "weapon_p90":               price = 2350; break;
+-
+-            case "weapon_nova":              price = 1050; break;
+-            case "weapon_xm1014":           price = 2000; break;
+-            case "weapon_sawedoff":          price = 1100; canBuy = isT; break;
+-            case "weapon_mag7":              price = 1300; canBuy = isCT; break;
+ 
+             case "weapon_galilar":           price = 1800; canBuy = isT; break;
+             case "weapon_ak47":              price = 2700; canBuy = isT; break;
+-            case "weapon_sg556":             price = 3000; canBuy = isT; break;
+             case "weapon_famas":             price = 1950; canBuy = isCT; break;
+             case "weapon_m4a1":              price = 2900; canBuy = isCT; break;
+             case "weapon_m4a1_silencer":     price = 2900; canBuy = isCT; break;
+@@ -738,11 +763,6 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+             case "weapon_ssg08":             price = 1700; break;
+             case "weapon_awp":               price = 4750; break;
+-            case "weapon_scar20":            price = 5000; canBuy = isCT; break;
+-            case "weapon_g3sg1":             price = 5000; canBuy = isT; break;
+-
+-            case "weapon_negev":             price = 1700; break;
+-            case "weapon_m249":              price = 5200; break;
+ 
+             default: canBuy = false; break;
+         }
+@@ -772,7 +792,9 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+     private bool Refund(CCSPlayerController player, string itemName)
+     {
+-        if (!player.IsValid || !player.IsBot || player.InGameMoneyServices == null)
++        // Only tracked weapon entities can be refunded at a known price.
++        if (!itemName.StartsWith("weapon_", StringComparison.Ordinal) ||
++            !player.IsValid || !player.IsBot || player.InGameMoneyServices == null)
+         return false;
+ 
+         var pawn = player.PlayerPawn.Value;
+@@ -789,12 +811,15 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+         if (itemName.StartsWith("weapon_"))
+         {
+-            hasItem = pawn.WeaponServices != null && pawn.WeaponServices.MyWeapons
+-                .Any(w => w.Value != null && w.Value.DesignerName == itemName);
+-        }
+-        else if (itemName == "item_assaultsuit" || itemName == "item_kevlar")
+-        {
+-            hasItem = pawn.ArmorValue > 0;
++            if (pawn.WeaponServices == null) return false;
++            var matches = pawn.WeaponServices.MyWeapons
++                .Where(h => h.Value is { IsValid: true } w && w.DesignerName == itemName).ToArray();
++            if (matches.Length != 1 || matches[0].Value!.As<CCSWeaponBase>().PrevOwner.IsValid)
++                return false;
++            // A free spawn pistol may be traded. Paid guns must match this bot's
++            // purchase event for this particular entity, not just its weapon name.
++            hasItem = IsConfiguredStarter(player, itemName) ||
++                (player.UserId is int userId && _roundPurchases.Contains((userId, matches[0].Raw)));
+         }
+ 
+         if (!hasItem)
+@@ -804,9 +829,6 @@ public sealed class BotBuyPatch : BasePlugin
+ 
+         switch (itemName)
+         {
+-            case "item_kevlar":              price = 650; break;
+-            case "item_assaultsuit":         price = 1000; break;
+-
+             case "weapon_taser":             price = 200; break;
+ 
+             case "weapon_glock":             canRefund = isT; break;
+@@ -855,15 +877,7 @@ public sealed class BotBuyPatch : BasePlugin
+         if (!canRefund)
+             return false;
+         
+-        if (itemName.StartsWith("weapon_"))
+-        {
+-            player.RemoveItemByDesignerName(itemName);
+-        }
+-        else if (itemName == "item_assaultsuit" || itemName == "item_kevlar")
+-        {
+-            pawn.ArmorValue = 0;
+-            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_ArmorValue");
+-        }
++        player.RemoveItemByDesignerName(itemName);
+ 
+         player.InGameMoneyServices.Account += price;
+         // Cap at mp_maxmoney
+@@ -908,37 +922,7 @@ public sealed class BotBuyPatch : BasePlugin
+         return true;
+     }
+ 
+-    private bool IsFirstRoundOfHalf()
+-    {
+-        try
+-        {
+-            var gameRules = Utilities
+-                .FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules")
+-                .FirstOrDefault()?.GameRules;
+-
+-            if (gameRules == null)
+-                return false;
+-
+-            int played = gameRules.TotalRoundsPlayed;
+-            int maxRounds = ConVar<int>.Find("mp_maxrounds")?.Value ?? 24;
+-            int otMaxRounds = ConVar<int>.Find("mp_overtime_maxrounds")?.Value ?? 6;
+-
+-            if (maxRounds <= 0) maxRounds = 24;
+-            if (otMaxRounds <= 0) otMaxRounds = 6;
+-
+-            int half = maxRounds / 2;
+-            int otHalf = otMaxRounds / 2;
+-
+-            return played == 0
+-                || played == half
+-                || played == maxRounds
+-                || (played > maxRounds && (played - maxRounds) % otHalf == 0);
+-        }
+-        catch
+-        {
+-            return false;
+-        }
+-    }
++    private static bool IsFirstRoundOfHalf() => GetBuyRound() != BuyRound.Regular;
+ 
+     private bool IsSecondToLastRoundOfHalf()
+     {

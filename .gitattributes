@@ -1,0 +1,2 @@
+# Patch context must retain the line endings from each pinned upstream blob.
+/patches/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
