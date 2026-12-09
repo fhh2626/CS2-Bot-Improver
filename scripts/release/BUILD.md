@@ -6,7 +6,13 @@
 
 - Windows x64、PowerShell 7.2 或更高版本、Git、xmake、Visual Studio 2022 C++ 构建工具和 Windows SDK。
 - Qt 6 的 `msvc2022_64` SDK，以及 .NET 10 SDK。
-- 初始化子模块（`git submodule update --init --recursive`）。新的 C++/Qt 面板源码已在主仓库的 `tools/CS2BotPanel`，不需要额外检出面板仓库。仍可用 `-PanelSource` 指定另一个 Git 源码目录。旧的 `Panel` 子模块不参与构建。
+- 新的 C++/Qt 面板源码已在主仓库的 `tools/CS2BotPanel`，不需要额外检出面板仓库。仍可用 `-PanelSource` 指定另一个 Git 源码目录。旧的 `Panel` 子模块不参与构建。
+
+在主仓库初始化发布脚本需要的两个子模块。其他依赖由固定的上游 Windows 包提供，无需递归检出。
+
+```powershell
+git submodule update --init -- addons/counterstrikesharp/plugins/BotBuy addons/counterstrikesharp/plugins/NadeSystem
+```
 
 在主仓库运行：
 
