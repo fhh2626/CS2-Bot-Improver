@@ -3,16 +3,16 @@
 {
 	default =
 	{
-		aim_target_acquisition_lerp_time = 0.10
-		aim_target_acquisition_lerp_time_deviation = 0.05
+		aim_target_acquisition_lerp_time = 0.13
+		aim_target_acquisition_lerp_time_deviation = 0.03
 		aim_target_acquisition_angle_penalty = 0.0
 		aim_target_acquisition_angle_penalty_deviation = 0.0
 		aim_target_acquisition_angle_penalty_reduction_ratio = 0.0
 		aim_target_acquisition_angle_tolerance = 0.0
 		aim_target_acquisition_angle_lerp_bias = 0.0
-		aim_target_tracking_lerp_time = 0.06
-		aim_target_tracking_lerp_time_deviation = 0.05
-		aim_target_tracking_focus_interval = 0.09
+		aim_target_tracking_lerp_time = 0.09
+		aim_target_tracking_lerp_time_deviation = 0.025
+		aim_target_tracking_focus_interval = 0.11
 		aim_target_tracking_focus_interval_deviation = 0.02
 		aim_target_tracking_angle_lerp_bias = 0.05
 		aim_ready_angle_tolerance = 0.1
@@ -29,7 +29,7 @@
 		look_around_lerp_time_deviation = 0.05
 		look_around_lerp_bias = 0.5
 
-		reaction_time = 0.11
+		reaction_time = 0.13
 
 		combat_crouch_chance = 0.4
 		combat_dodge_command_duration = 1.2

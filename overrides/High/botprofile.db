@@ -18,13 +18,13 @@
 Default
         Skill = 100
         Aggression = 100
-        ReactionTime = 0.11
+        ReactionTime = 0.12
         AttackDelay = 0.04
         Teamwork = 100
         AimFocusInitial = 0                    // initial focus spread in degrees (from desired center)
         AimFocusDecay = 0                             // how much focus shrinks per second (.25 = 25% of size after 1 sec)
-        AimFocusOffsetScale = 0.035              // controls accuracy when tracking to target (0 == perfect, should always be < 1)
-        AimfocusInterval = 0.05                  // how often focus is adjusted (smaller intervals means better movement tracking)
+        AimFocusOffsetScale = 0.040              // controls accuracy when tracking to target (0 == perfect, should always be < 1)
+        AimfocusInterval = 0.060                  // how often focus is adjusted (smaller intervals means better movement tracking)
         WeaponPreference = none
         Cost = 4
         Difficulty = NORMAL
@@ -33,8 +33,8 @@ Default
 	    LookAngleMaxAccelNormal = 6000.0
 	    LookAngleStiffnessNormal = 550.0
 	    LookAngleDampingNormal = 45.0
-	    LookAngleMaxAccelAttacking = 7500.0
-	    LookAngleStiffnessAttacking = 800.0
+	    LookAngleMaxAccelAttacking = 6500.0
+	    LookAngleStiffnessAttacking = 650.0
 	    LookAngleDampingAttacking = 39.95
 End
 
@@ -188,90 +188,90 @@ End
 
 Template ProTop
     Skill = 100
-	ReactionTime = 0.11
+	ReactionTime = 0.12
 	AttackDelay = 0.04
 	AimFocusInitial = 0
 	AimFocusDecay = 0.0000001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template ProFast   // sniper rifler rusher
 	Skill = 100
-	ReactionTime = 0.11
+	ReactionTime = 0.12
 	AttackDelay = 0.04
 	AimFocusInitial = 0
 	AimFocusDecay = 0.001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template ProPrecise   // sniper scoper fastshot camper
 	Skill = 100
-	ReactionTime = 0.11
+	ReactionTime = 0.12
 	AttackDelay = 0.04
 	AimFocusInitial = 0
 	AimFocusDecay = 0.0000001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template ProSlow    // duelist sniper
 	Skill = 100
-    ReactionTime = 0.11
+    ReactionTime = 0.12
     AttackDelay = 0.04
     AimFocusInitial = 0.00000001
 	AimFocusDecay = 0.00000001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template ProSteady    // rifler
     Skill = 100
-    ReactionTime = 0.11
+    ReactionTime = 0.12
     AttackDelay = 0.04
     AimFocusInitial = 0.0001
 	AimFocusDecay = 0.0001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
     Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template RankRifler    // rifler
 	Skill = 49
-	ReactionTime = 0.16
+	ReactionTime = 0.17
 	AttackDelay = 0.04
 	VoicePitch = 85
 	AimFocusInitial = 0.01
 	AimFocusDecay = 1
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template RankDuelist    // duelist rusher
 	Skill = 49
-	ReactionTime = 0.16
+	ReactionTime = 0.17
 	AttackDelay = 0.04
 	AimFocusInitial = 0.25
 	AimFocusDecay = 0.05
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
 	Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 
 Template RankOthers    // sniper scoper rifler
     Skill = 49
-    ReactionTime = 0.16
+    ReactionTime = 0.17
     AttackDelay = 0.04
     AimFocusInitial = 0.00001
 	AimFocusDecay = 0.0000001
-	AimFocusOffsetScale = 0.035
-	AimfocusInterval = 0.05
+	AimFocusOffsetScale = 0.040
+	AimfocusInterval = 0.060
     Difficulty = EXPERT+HARD+NORMAL+EASY
 End
 

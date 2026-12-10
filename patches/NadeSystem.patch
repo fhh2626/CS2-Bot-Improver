@@ -1,5 +1,5 @@
 diff --git a/NadeSystem.cs b/NadeSystem.cs
-index f60444c..2fc7d55 100644
+index f60444c..cba4651 100644
 --- a/NadeSystem.cs
 +++ b/NadeSystem.cs
 @@ -25,7 +25,7 @@ namespace NadeSystem;
@@ -20,7 +20,13 @@ index f60444c..2fc7d55 100644
      private HashSet<uint>         _smokeCooldownBots = new();
      private int                   _tick              = 0;
      private bool                  _roundOver         = false;
-@@ -56,6 +56,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -50,12 +50,11 @@ public partial class NadeSystemPlugin : BasePlugin
+     private HashSet<uint>         _poorBots          = new();
+     // Information System
+     private Dictionary<string, float> _probFailCooldown = new();
+-    // flash immunity
+-    private Dictionary<uint, float> _botFlashImmunityUntil = new();
+     // Special Nades
      private bool _defuseSmokeUsed    = false;
      private bool _defuseFlashUsed    = false;
      private bool _plantSmokeUsed     = false;
@@ -428,7 +434,7 @@ index 0000000..5c64d6b
 +    }
 +}
 diff --git a/NadeSystemPlugin.Lifecycle.cs b/NadeSystemPlugin.Lifecycle.cs
-index f7655f8..414210c 100644
+index f7655f8..5fbd5a8 100644
 --- a/NadeSystemPlugin.Lifecycle.cs
 +++ b/NadeSystemPlugin.Lifecycle.cs
 @@ -29,6 +29,7 @@ public partial class NadeSystemPlugin : BasePlugin
@@ -439,7 +445,7 @@ index f7655f8..414210c 100644
  
          RegisterEventHandler<EventRoundStart>(OnRoundStart);
          RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
-@@ -36,18 +37,23 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -36,18 +37,22 @@ public partial class NadeSystemPlugin : BasePlugin
          RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
          RegisterListener<Listeners.OnTick>(OnTick);
          RegisterEventHandler<EventBombBegindefuse>(OnBombBeginDefuse);
@@ -447,7 +453,7 @@ index f7655f8..414210c 100644
          RegisterEventHandler<EventBombBeginplant>(OnBombBeginPlant);
 +        RegisterEventHandler<EventBombAbortplant>(OnBombAbortPlant);
          RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
-         RegisterEventHandler<EventPlayerBlind>(OnPlayerBlind);
+-        RegisterEventHandler<EventPlayerBlind>(OnPlayerBlind);
          RegisterEventHandler<EventWeaponFire>(OnWeaponFire);
          RegisterEventHandler<EventPlayerSound>(OnPlayerSound);
 +        RegisterListener<Listeners.OnMapEnd>(CancelPreparedThrows);
@@ -464,7 +470,7 @@ index f7655f8..414210c 100644
              _roundNadeMoneyPerBot.Clear();
          });
          
-@@ -57,6 +63,8 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -57,6 +62,8 @@ public partial class NadeSystemPlugin : BasePlugin
      }
  
  
@@ -473,7 +479,7 @@ index f7655f8..414210c 100644
      // * Resets all per-round plugin state when a round starts
      private HookResult OnRoundStart(EventRoundStart @event, GameEventInfo info)
      {
-@@ -65,7 +73,8 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -65,7 +72,8 @@ public partial class NadeSystemPlugin : BasePlugin
          _roundCountByTeam.Clear();
          _roundCountByBot.Clear();
          _cooldowns.Clear();
@@ -483,7 +489,7 @@ index f7655f8..414210c 100644
          _smokeCooldownBots.Clear();
          _roundSpendPerBot.Clear();
          _roundNadeMoneyPerBot.Clear();
-@@ -73,6 +82,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -73,10 +81,10 @@ public partial class NadeSystemPlugin : BasePlugin
          _defuseFlashUsed  = false;
          _plantSmokeUsed   = false;
          _botMolotovDmgStart.Clear();
@@ -491,7 +497,11 @@ index f7655f8..414210c 100644
          _earlySmokeCountByTeam.Clear();
          _botInFlashZone.Clear();
          _botFlashRatioWindow.Clear();
-@@ -139,7 +149,12 @@ public partial class NadeSystemPlugin : BasePlugin
+-        _botFlashImmunityUntil.Clear();
+         _molotovEscapeSmokeCooldown.Clear();
+         _retaliationCooldown.Clear();
+         // Information System
+@@ -139,7 +147,12 @@ public partial class NadeSystemPlugin : BasePlugin
      {
          var player = @event.Userid;
          if (player != null && player.IsValid)
@@ -505,7 +515,50 @@ index f7655f8..414210c 100644
          return HookResult.Continue;
      }
  
-@@ -223,6 +238,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -179,42 +192,6 @@ public partial class NadeSystemPlugin : BasePlugin
+                 + costTable["molotov"];
+         return cap;
+     }
+-    // Don't blind ourselves and our teammates
+-    // * Cancels friendly flashes covered by temporary bot immunity
+-    private HookResult OnPlayerBlind(EventPlayerBlind @event, GameEventInfo info)
+-    {
+-        var victim   = @event.Userid;
+-
+-        if (victim is null || !victim.IsValid || !victim.IsBot)
+-            return HookResult.Continue;
+-        // In case the bot has been taken over
+-        bool isTakenOver = victim.HasBeenControlledByPlayerThisRound;
+-        if (isTakenOver)
+-            return HookResult.Continue;
+-
+-        var pawn = victim.PlayerPawn?.Value;
+-        if (_botFlashImmunityUntil.TryGetValue((uint)victim.Index, out float immuneUntil)
+-            && Server.CurrentTime <= immuneUntil)
+-        {
+-            if (pawn != null && pawn.IsValid)
+-            {
+-                @event.BlindDuration = 0f;
+-
+-                ref float blindStartTime = ref pawn.BlindStartTime;
+-                blindStartTime = 0f;
+-
+-                ref float blindUntilTime = ref pawn.BlindUntilTime;
+-                blindUntilTime = 0f;
+-
+-                ref float flashDuration = ref pawn.FlashDuration;
+-                flashDuration = 0f;
+-
+-                ref float flashMaxAlpha = ref pawn.FlashMaxAlpha;
+-                flashMaxAlpha = 0f;
+-            }
+-        }
+-        return HookResult.Continue;
+-    }
+     // ═══════════════════════════════════════════════════════════
+     //  Tick
+     // ═══════════════════════════════════════════════════════════
+@@ -223,6 +200,7 @@ public partial class NadeSystemPlugin : BasePlugin
      private void OnTick()
      {
          _tick++;
@@ -514,7 +567,7 @@ index f7655f8..414210c 100644
          {
              if (_tick % 256 == 0) PruneCooldowns();
 diff --git a/NadeSystemPlugin.Replay.cs b/NadeSystemPlugin.Replay.cs
-index a855edd..db9b271 100644
+index a855edd..c39797b 100644
 --- a/NadeSystemPlugin.Replay.cs
 +++ b/NadeSystemPlugin.Replay.cs
 @@ -24,15 +24,23 @@ public partial class NadeSystemPlugin : BasePlugin
@@ -633,9 +686,19 @@ index a855edd..db9b271 100644
                      }
                      flash.TeamNum             = teamNum;
                      flash.Thrower.Raw         = botPawn.EntityHandle.Raw;
-@@ -207,11 +221,11 @@ public partial class NadeSystemPlugin : BasePlugin
-                         _botFlashImmunityUntil[(uint)teammate.Index] = immuneUntil;
-                     }
+@@ -197,21 +211,12 @@ public partial class NadeSystemPlugin : BasePlugin
+                     flash.DispatchSpawn();
+                     flash.Teleport(origin, angles, velocity);
+                     AnnounceGrenadeThrow(bot, gtype);
+-                    // Flash Immunity
+-                    float immuneUntil = Server.CurrentTime + 2f;
+-                    foreach (var teammate in Utilities
+-                        .FindAllEntitiesByDesignerName<CCSPlayerController>("cs_player_controller"))
+-                    {
+-                        if (!teammate.IsValid || !teammate.IsBot) continue;
+-                        if ((int)teammate.TeamNum != (int)bot.TeamNum) continue;
+-                        _botFlashImmunityUntil[(uint)teammate.Index] = immuneUntil;
+-                    }
                      Server.PrintToConsole(
 -                        $"[NadeSystem] Replayed [flash] id={g.Id[..8]}... " +
 +                        $"[NadeSystem] Replayed [flash] id={shortId} " +
@@ -647,7 +710,7 @@ index a855edd..db9b271 100644
                  }
  
                  // ── DECOY — CreateEntityByName ─────────────────────────────
-@@ -221,7 +235,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -221,7 +226,7 @@ public partial class NadeSystemPlugin : BasePlugin
                      if (decoy == null)
                      {
                          Server.PrintToConsole("[NadeSystem] decoy CreateEntityByName null");
@@ -656,7 +719,7 @@ index a855edd..db9b271 100644
                      }
                      decoy.TeamNum             = teamNum;
                      decoy.Thrower.Raw         = botPawn.EntityHandle.Raw;
-@@ -241,10 +255,10 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -241,10 +246,10 @@ public partial class NadeSystemPlugin : BasePlugin
                      StartDecoyFlashLoop(bot, g, decoy, teamNum, angles);
                      AnnounceGrenadeThrow(bot, gtype);
                      Server.PrintToConsole(
@@ -669,7 +732,7 @@ index a855edd..db9b271 100644
                  }
  
                  // ── SMOKE — native CSmokeGrenadeProjectile::Create() ───
-@@ -261,7 +275,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -261,7 +266,7 @@ public partial class NadeSystemPlugin : BasePlugin
                      if (smoke == null || !smoke.IsValid)
                      {
                          Server.PrintToConsole("[NadeSystem] smoke native Create returned null");
@@ -678,7 +741,7 @@ index a855edd..db9b271 100644
                      }
                      smoke.TeamNum             = teamNum;
                      smoke.Thrower.Raw         = botPawn.EntityHandle.Raw;
-@@ -269,11 +283,11 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -269,11 +274,11 @@ public partial class NadeSystemPlugin : BasePlugin
                      smoke.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
                      AnnounceGrenadeThrow(bot, gtype);
                      Server.PrintToConsole(
@@ -692,7 +755,7 @@ index a855edd..db9b271 100644
                  }
  
                  // ── HE — native CHEGrenadeProjectile::Create() ────────
-@@ -289,7 +303,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -289,7 +294,7 @@ public partial class NadeSystemPlugin : BasePlugin
                      if (he == null || !he.IsValid)
                      {
                          Server.PrintToConsole("[NadeSystem] HE native Create returned null");
@@ -701,7 +764,7 @@ index a855edd..db9b271 100644
                      }
                      he.TeamNum             = teamNum;
                      he.Thrower.Raw         = botPawn.EntityHandle.Raw;
-@@ -297,11 +311,11 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -297,11 +302,11 @@ public partial class NadeSystemPlugin : BasePlugin
                      he.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
                      AnnounceGrenadeThrow(bot, gtype);
                      Server.PrintToConsole(
@@ -715,7 +778,7 @@ index a855edd..db9b271 100644
                  }
  
                  // ── MOLOTOV — native CMolotovProjectile::Create() ─────
-@@ -319,7 +333,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -319,7 +324,7 @@ public partial class NadeSystemPlugin : BasePlugin
                      if (molotov == null || !molotov.IsValid)
                      {
                          Server.PrintToConsole("[NadeSystem] molotov native Create returned null");
@@ -724,7 +787,7 @@ index a855edd..db9b271 100644
                      }
                      molotov.TeamNum             = teamNum;
                      molotov.Thrower.Raw         = botPawn.EntityHandle.Raw;
-@@ -327,11 +341,11 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -327,11 +332,11 @@ public partial class NadeSystemPlugin : BasePlugin
                      molotov.OwnerEntity.Raw     = botPawn.EntityHandle.Raw;
                      AnnounceGrenadeThrow(bot, gtype);
                      Server.PrintToConsole(
@@ -738,7 +801,7 @@ index a855edd..db9b271 100644
                  }
  
                  Server.PrintToConsole(
-@@ -341,7 +355,8 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -341,7 +346,8 @@ public partial class NadeSystemPlugin : BasePlugin
              {
                  Server.PrintToConsole($"[NadeSystem] SpawnProjectile error: {ex.Message}");
              }
@@ -749,7 +812,7 @@ index a855edd..db9b271 100644
  
      // Prevent a flashbang from detonating
 diff --git a/NadeSystemPlugin.SpecialGrenades.cs b/NadeSystemPlugin.SpecialGrenades.cs
-index 8cf8391..ff5cfef 100644
+index 8cf8391..aff818c 100644
 --- a/NadeSystemPlugin.SpecialGrenades.cs
 +++ b/NadeSystemPlugin.SpecialGrenades.cs
 @@ -24,30 +24,38 @@ public partial class NadeSystemPlugin : BasePlugin
@@ -856,11 +919,9 @@ index 8cf8391..ff5cfef 100644
                      flash.TeamNum             = (byte)teamNum;
                      flash.Thrower.Raw         = botPawn.EntityHandle.Raw;
                      flash.OriginalThrower.Raw = botPawn.EntityHandle.Raw;
-@@ -105,31 +117,31 @@ public partial class NadeSystemPlugin : BasePlugin
-                     flash.Teleport(spawnPos, ang, vel);
+@@ -106,30 +118,29 @@ public partial class NadeSystemPlugin : BasePlugin
                      flash.DispatchSpawn();
                      flash.Teleport(spawnPos, ang, vel);
-+                    _botFlashImmunityUntil[botIdx] = Server.CurrentTime + 2f;
                      AnnounceGrenadeThrow(bot, gtype);
 +                    return true;
                  }
@@ -898,7 +959,7 @@ index 8cf8391..ff5cfef 100644
          // Defuse smoke
          if (!_defuseSmokeUsed)
          {
-@@ -142,8 +154,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -142,8 +153,7 @@ public partial class NadeSystemPlugin : BasePlugin
  
              if (hasDefuser || Random.Shared.NextDouble() < 0.33)
              {
@@ -908,7 +969,7 @@ index 8cf8391..ff5cfef 100644
              }
          }
  
-@@ -152,11 +163,11 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -152,11 +162,10 @@ public partial class NadeSystemPlugin : BasePlugin
          {
              if (Random.Shared.NextDouble() < 0.20)
              {
@@ -920,12 +981,11 @@ index 8cf8391..ff5cfef 100644
 +                TryObjectiveSupport(bot, "flash", defusing: true, () =>
 +                {
 +                    _defuseFlashUsed = true;
-+                    _botFlashImmunityUntil[(uint)bot.Index] = Server.CurrentTime + 2f;
 +                });
              }
          }
  
-@@ -167,26 +178,75 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -167,26 +176,75 @@ public partial class NadeSystemPlugin : BasePlugin
      // * Triggers smoke support when a bot starts planting
      private HookResult OnBombBeginPlant(EventBombBeginplant @event, GameEventInfo info)
      {
@@ -1013,7 +1073,7 @@ index 8cf8391..ff5cfef 100644
      // * Dispatches damage-driven grenade reactions
      private HookResult OnPlayerHurt(EventPlayerHurt @event, GameEventInfo info)
      {
-@@ -211,33 +271,50 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -211,33 +269,50 @@ public partial class NadeSystemPlugin : BasePlugin
          bool isMolotovDmg = weapon.Contains("inferno", StringComparison.OrdinalIgnoreCase)
                           || weapon.Contains("molotov", StringComparison.OrdinalIgnoreCase)
                           || weapon.Contains("incgrenade", StringComparison.OrdinalIgnoreCase);
@@ -1075,7 +1135,7 @@ index 8cf8391..ff5cfef 100644
      }
      // Revenge grenade
      // * Selects and throws a retaliatory explosive grenade
-@@ -270,32 +347,13 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -270,32 +345,13 @@ public partial class NadeSystemPlugin : BasePlugin
          var atkPos = GetActiveLivePawn(attacker)?.AbsOrigin;
          if (atkPos == null) return;
  
@@ -1114,7 +1174,7 @@ index 8cf8391..ff5cfef 100644
  
          // Build candidate list (single pass: filter then sort)
          // primary  : satisfies both direction and distance check  -> first
-@@ -308,9 +366,7 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -308,9 +364,7 @@ public partial class NadeSystemPlugin : BasePlugin
                  if (gt != "he" && gt != "molotov" && gt != "incgrenade") return false;
                  float d = Dist3D(atkPos.X, atkPos.Y, atkPos.Z,
                                   g.LandingPosition.X, g.LandingPosition.Y, g.LandingPosition.Z);
@@ -1125,7 +1185,7 @@ index 8cf8391..ff5cfef 100644
              })
              .OrderByDescending(g => FacesThrowDirection(victimPawn, g) ? 1 : 0)
              .ThenBy(g => vPosForSort == null ? 0f :
-@@ -318,50 +374,76 @@ public partial class NadeSystemPlugin : BasePlugin
+@@ -318,50 +372,76 @@ public partial class NadeSystemPlugin : BasePlugin
                         g.ProjectilePosition.X, g.ProjectilePosition.Y, g.ProjectilePosition.Z))
              .ToList();
  

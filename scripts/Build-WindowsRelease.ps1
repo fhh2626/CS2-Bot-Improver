@@ -77,6 +77,12 @@ $stage = Join-Path $work 'package'
 $game = Join-Path $stage 'game/csgo'
 [void][IO.Directory]::CreateDirectory($game)
 foreach ($dir in 'addons','cfg','backup') { Copy-Item -LiteralPath (Join-Path $base $dir) -Destination $game -Recurse }
+# Let the engine's grenade-danger handler turn bots and interrupt their aim.
+# Omit only the upstream opt-out; the remaining BotAI definitions stay intact.
+$botAiData = Join-Path $game 'addons/counterstrikesharp/plugins/BotAI/gamedata.json'
+$botAiPatches = [System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($botAiData)).AsObject()
+if (!$botAiPatches.Remove('FlashbangAvoidance_Disable')) { throw 'Expected BotAI flash avoidance opt-out not found.' }
+[IO.File]::WriteAllText($botAiData, $botAiPatches.ToJsonString([System.Text.Json.JsonSerializerOptions]@{ WriteIndented = $true }))
 # Keep the active gameinfo.gi in the user's existing installation. Only ship mode templates.
 foreach ($mode in 'Online','WithBots') { Require-File (Join-Path $game "backup/$mode/gameinfo.gi") }
 Copy-Tracked $repo $game @('cfg')
